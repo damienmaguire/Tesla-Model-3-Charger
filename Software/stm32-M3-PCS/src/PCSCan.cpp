@@ -15,10 +15,10 @@ bool GotDCI=false;
 uint16_t PCS_Power_Req=0;
 uint16_t DCDCSpnt=0;
 float DCDCAmps=0;
-uint16_t ACLim=0;
+float ACLim=0;
 float ACPwr=0;
-uint16_t ACVolts=0;
-uint16_t ACAmps=0;
+float ACVolts=0;
+float ACAmps=0;
 uint16_t HVVolts=375;  //Last good HV (DC link) voltage in whole volts. This is echoed back to the PCS in message 0x22A.
                        //375 V is only a starting value used until the first real reading arrives.
 
@@ -46,6 +46,7 @@ uint16_t DCDCTemp=0;
 uint16_t DCDCBTemp=0;
 uint8_t ACILim=0;
 uint8_t Count545=0;
+uint8_t Count3A1=0;
 float ChgPavail=0;
 float IOut_PhA=0;
 float IOut_PhB=0;
@@ -119,12 +120,12 @@ void PCSCan::handle224(uint32_t data[2])  //DCDC Info
 void PCSCan::handle264(uint32_t data[2])  //PCS Chg Line Status
 
 {
-    uint8_t* bytes = (uint8_t*)data;//
+  uint8_t* bytes = (uint8_t*)data;//
 
-  ACLim = (((bytes[5]<<8 | bytes[4])&0x3ff)*0.1);
+  ACLim = (((bytes[5]<<8 | bytes[4])&0x3ff)*0.1f);
   ACPwr = ((bytes[3])*.1f);
-  ACVolts = (((bytes[1]<<8 | bytes[0])&0x3FFF)*0.033);
-  ACAmps = (((bytes[2]<<9 | bytes[1])>>7)*0.1);
+  ACVolts = (((bytes[1]<<8 | bytes[0])&0x3FFF)*0.0333f);
+  ACAmps = ((((bytes[2]<<8 | bytes[1])>>6)&0x1FF)*0.1f);//line current. 9 bit unsigned int in bits 14-22. scale 0.1. (The old decode started one bit too late.)
 
   Param::SetFloat(Param::powerac, ACPwr);
   Param::SetFloat(Param::uac, ACVolts);
@@ -262,7 +263,7 @@ void PCSCan::handle424(uint32_t data[2])  //PCS Alert Log
     {
     pcs_alert_matrix[PCS_AlertCnt]=PCSAlertId;
     PCS_AlertCnt++;
-    if(PCS_AlertCnt>10)PCS_AlertCnt=0;
+    if(PCS_AlertCnt>=10)PCS_AlertCnt=0;//the log holds 10 entries (0-9), so wrap BEFORE writing a 11th one past the end
     Param::SetInt(Param::PCSAlertCnt, PCS_AlertCnt);
     }
 
@@ -486,29 +487,18 @@ void PCSCan::Msg2B2(uint16_t Charger_Power)
 {
    //Charge Power Request
    PCS_Power_Req=Charger_Power;//Param::GetFloat(Param::pacspnt)*1000.0f;
-   if(!Short2B2)
-   {
-    uint8_t bytes[5];//Older firmware sends this as dlc=3, newer sends as dlc=5.
+   uint8_t bytes[5];//Older firmware sends this as dlc=3, newer sends as dlc=5.
                     //A missmatch here will trigger a can rationality error.
    bytes[0]=PCS_Power_Req & 0xFF;//KW scale 0.001 16 bit unsigned in bytes 0 and 1. e.g. 0x0578 = 1400 dec = 1400Watts=1.4kW.
    bytes[1]=PCS_Power_Req >> 8;
+   //Byte 2 is the charge enable flag (0x02 = charger enabled), as in the original Arduino sketch.
+   //The old code wrote the 0x02 into byte 0 instead (which overwrote the low byte of the power request, so the
+   //request only changed in steps of 256 W) and left byte 2 unset when charging.
    if(DigIo::chena_out.Get()) bytes[2]=0x00;//Set charger disabled.
-   if(!DigIo::chena_out.Get()) bytes[0]=0x02;//Set charger enabled.
+   else bytes[2]=0x02;//Set charger enabled.
    bytes[3]=0x00;
    bytes[4]=0x00;
-   Can::GetInterface(0)->Send(0x2B2, (uint32_t*)bytes,5);
-   }
-   else
-   {
-    uint8_t bytes[3];//Older firmware sends this as dlc=3, newer sends as dlc=5.
-                    //A missmatch here will trigger a can rationality error.
-   bytes[0]=PCS_Power_Req & 0xFF;//KW scale 0.001 16 bit unsigned in bytes 0 and 1. e.g. 0x0578 = 1400 dec = 1400Watts=1.4kW.
-   bytes[1]=PCS_Power_Req >> 8;
-   if(DigIo::chena_out.Get()) bytes[2]=0x00;//Set charger disabled.
-   if(!DigIo::chena_out.Get()) bytes[0]=0x02;//Set charger enabled.
-   Can::GetInterface(0)->Send(0x2B2, (uint32_t*)bytes,3);
-   }
-
+   Can::GetInterface(0)->Send(0x2B2, (uint32_t*)bytes, Short2B2 ? 3 : 5);
 }
 
 void PCSCan::Msg321()
@@ -538,19 +528,29 @@ void PCSCan::Msg333()
 
 void PCSCan::Msg3A1()
 {
-   DCDCSpnt=Param::GetFloat(Param::udcdc)*100.0f;
+   //12 V target in units of 0.01 V. Rounded, and limited to what fits in 11 bits.
+   DCDCSpnt=(uint16_t)(Param::GetFloat(Param::udcdc)*100.0f + 0.5f);
+   if(DCDCSpnt>2047) DCDCSpnt=2047;
    uint8_t bytes[8];//VCFront vehicle status
    bytes[0]=0x09;//This message contains the 12v dcdc target setpoint. bits 16-26 as an 11bit unsigned int. scale 0.01
    bytes[1]=0x62;
    bytes[2]=DCDCSpnt & 0xFF;//78 , d gives us a 14v target.
-   bytes[3]=((DCDCSpnt >> 8)|0x99);//0x9D;
+   //The top 3 bits of the setpoint go in the low 3 bits of this byte, the other bits of the byte are fixed flags (0x98).
+   //The old code OR-ed in 0x99, which also forced the lowest setpoint bit on: any target between 12.00 V and 12.79 V
+   //was sent as 14.56 V to 15.35 V. Targets from 13.00 V up were not affected.
+   bytes[3]=((DCDCSpnt >> 8) & 0x07) | 0x98;
    bytes[4]=0x08;
    bytes[5]=0x2C;
-   bytes[6]=0x12;
-   bytes[7]=0x5A;
+   //Byte 6: rolling message counter (0-15) in the top 4 bits, as the real car sends it. The 0x2 in the low 4 bits is a fixed flag.
+   bytes[6]=(Count3A1<<4)|0x02;
+   //Byte 7: checksum, same method as 0x545. The old fixed value (0x5A) was only correct for a different setpoint,
+   //so the PCS may have been ignoring this message and using its own default 12 V target. NOTE: now that the
+   //checksum is right, the PCS may start following the "udcdc" parameter, so check the 12 V output after updating.
+   bytes[7]=CalcPCSChecksum((uint8_t*)bytes, 0x3A1);
    Can::GetInterface(0)->Send(0x3A1, (uint32_t*)bytes,8);
+   Count3A1++;
+   if(Count3A1>0x0F) Count3A1=0;
 }
-
 
 void PCSCan::Msg3B2()
 {
