@@ -1,7 +1,102 @@
 # Tesla Model 3 PCS Controller Firmware
+
 02/09/22: V1 of new firmware for STM32 based Tesla Model 3 PCS Controller.
 
+28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. Nothing here has been run on a PCS or a car yet.
+
+# What changed
+
+## Fault 1: DC-DC dropouts on acceleration and regen
+
+The controller has no HV sensor of its own. It used to copy the PCS's HV reading back to the PCS, but that reading only arrives about every 2 seconds, and it could freeze for good (the page number was compared as a whole byte, so about 1 page in 7 was thrown away, and the backup page was switched off permanently after one good reading).
+
+Now:
+
+- The page number uses only the low 5 bits of byte 0. Page 4 is the main HV source. Page 6 is accepted only if its 12 V looks sane and its HV agrees with page 4 within 5 V.
+- The backup page is no longer switched off for good. Readings must be a plausible HV voltage (0–550 V).
+- If no 12 V reading comes from the PCS for 5 seconds, the controller uses its own 12 V measurement instead.
+- `udcext` is an optional faster HV source (see below). If you map one onto it, that is sent to the PCS instead.
+- The run/shutdown request and the charger and DC-DC enable bits in message 0x22A now follow the real pins, so they can no longer disagree. Drive mode used to claim the charger was enabled.
+- The DC-DC state, sub-state and fault flag in message 0x224 are decoded. In drive mode only, if a fault lasts 1 second in a row, the DC-DC is switched off for 3 seconds (pin and CAN together), then switched back on, and we wait 10 seconds. At most 5 restarts in a row; the count clears after 60 seconds of healthy running, or when leaving drive mode. These timings are educated guesses.
+- Drive_En and the charge enable input are filtered: they turn on after 2 readings and off after 5 (readings are 100 ms apart). A single noisy reading no longer shuts the PCS down and restarts it.
+
+## Fault 2: charging stops after a few hundred watt-hours
+
+- The cable-plug (proximity) signal is filtered: a change must last 3 readings (0.3 s). The charge enable input uses the same filter as above (off after 0.5 s).
+- STOP is no longer a dead end. If the charge stopped because the enable input or the plug signal dropped out, and both have been good for 5 seconds, the charger does a complete clean restart (HV on, precharge wait, PCS enable, CAN, charge). At most 5 automatic restarts per cable plug-in; the count clears after 5 minutes of steady charging.
+- Over-voltage (battery full) and the time limit deliberately stay stopped. They are not restarted automatically. The PCS has no voltage control of its own, so auto-restarting would defeat end-of-charge.
+- The over-voltage check now counts only new HV readings from the PCS (they arrive about every 2 seconds) and needs 3 in a row above `udclim`. A stale reading can no longer stop the charge, and no fresh reading for 5 seconds means no decision.
+- Pilot (EVSE) current uses the standard formula: duty % × 0.6 (it was × 0.6667, about 11% too high), plus the standard formula above 85% duty.
+- `timedly = -1` (the stored default) no longer blocks charging forever.
+
+## Minor fixes
+
+- Message 0x3A1 (12 V target): the checksum is now calculated, and the message counter rolls 0–15, as the real car does.
+- 12 V setpoint encoding: targets of 12.00–12.79 V were being sent as 14.56–15.35 V. That is fixed, and setpoints are rounded.
+- Message 0x2B2: the “charger enabled” value 0x02 now goes in byte 2. It used to overwrite the low byte of the power request, so the request only changed in steps of 256 W, and byte 2 was left unset.
+- Line current (`iac`) uses the right bit positions. The AC values keep their decimals.
+- The alert log no longer writes past the end of its 10-entry array.
+- The `state` labels now match the code. STOP is 7.
+
+# New spot values
+
+These are display-only. No new saved parameters were added, so existing settings stay valid.
+
+| Name | ID | Meaning |
+|---|---|---|
+| `hvage` | 2051 | Seconds since the last good PCS HV reading (60 means none yet) |
+| `udcext` | 2052 | Optional external HV voltage, in volts (see below) |
+| `DCDCState` | 2053 | 0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error |
+| `DCDCSub` | 2054 | DC-DC sub-state. 12, 13, 14 and 16 are the various “faulted” sub-states |
+| `DCDCFault` | 2055 | The PCS's own DC-DC fault flag, 0=Off, 1=On |
+| `dcdcretry` | 2056 | How many DC-DC restarts have been tried this drive |
+| `laststop` | 2057 | Why the charge last stopped: 0=None, 1=EnableLost, 2=Unplugged, 3=OverVolt, 4=Timeout, 5=Fault |
+| `chgrestart` | 2058 | Automatic charge restarts this cable plug-in |
+
+# Using an external HV voltage (`udcext`)
+
+The PCS only reports its HV voltage about every 2 seconds, so a fast sag or rise on acceleration or regen can still leave the value we send to the PCS lagging. The only full fix is to feed in a faster HV measurement from the inverter, the BMS, or a shunt, over CAN.
+
+Map that message onto `udcext` with the terminal `can` command, then save it so it survives a reboot:
+
+```
+can r udcext 546 0 16 0.1
+save
+```
+
+The numbers after the name are, in order:
+
+- CAN identifier, in decimal (546 is 0x222, used here only as an example — use your inverter's or BMS's real message)
+- the first bit of the voltage field
+- how many bits wide that field is
+- the scale to volts. For a value already in whole volts, use 65536. For 0.1 V units, use 0.1, as in the example.
+
+If the mapped value is at least 50 V, looks plausible, and CAN messages are still arriving, it is sent to the PCS instead of the PCS's own reading. If you do not map anything, `udcext` stays at 0 and nothing changes.
+
+Useful commands:
+
+```
+can p
+can d udcext
+save
+```
+
+`can p` lists the current mappings. `can d udcext` removes this one.
+
+# Things to check on first test
+
+Nothing in this branch has been run on a PCS or a car. Please check:
+
+- `hvage` stays under about 2.5 s while driving. If you have mapped `udcext`, confirm that the HV sent in 0x22A now follows your inverter or BMS, not the slower PCS reading.
+- The DC-DC restart: the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull.
+- 12 V output, now that 0x3A1 has a valid checksum. The PCS may start following the `udcdc` parameter (default 14.0 V) where it may have been ignoring a bad checksum.
+- Charging after the 0x2B2 fix: byte 2 is now 0x02 when charging, and the power request follows the ramp in 10 W steps instead of 256 W steps. This is one line to revert if charging misbehaves.
+- A possible shutdown request in 0x22A for up to 100 ms when CAN first turns on, because the pins are set a tick later.
+- After an automatic charge restart, the PCS must pass through “wait for AC” (CHG_STAT 3) after the CAN gap. That needs a real charge to confirm.
+- Your EVSE's actual current limit should now match the reported `evselim`.
+
 # Compiling
+
 You will need the arm-none-eabi toolchain: https://developer.arm.com/open-source/gnu-toolchain/gnu-rm/downloads
 On Ubuntu type
 
@@ -17,4 +112,4 @@ Now you can compile stm32-<yourname> by typing
 
 And upload it to your board using a JTAG/SWD adapter, the updater.py script or the esp8266 web interface.
 
-
+This branch was built with arm-none-eabi-gcc 14.2.1 (14.2.1 was what was available; 10.3.1 was not). The build had no warnings with the Makefile's `-Wall -Wextra -pedantic`. Firmware size is about 27.6 KB of flash. No binaries are committed on this branch.
