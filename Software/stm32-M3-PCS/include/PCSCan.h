@@ -43,6 +43,8 @@ public:
 
     //How old the last good PCS HV reading is, in units of 10 ms (stops counting at 60 s).
     static uint16_t HvAge10ms();
+    //True when the PCS says its DC-DC converter is faulted (based on a recent 0x224 message).
+    static bool DcdcFault();
     //Goes up by one every time a new good HV reading arrives, so callers can tell new readings from old ones.
     static uint16_t HvSeq();
     //Call every 10 ms to keep the age counters running.

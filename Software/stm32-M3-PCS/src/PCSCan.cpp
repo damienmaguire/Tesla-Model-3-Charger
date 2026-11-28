@@ -14,7 +14,7 @@ bool Short2B2=false;
 bool GotDCI=false;
 uint16_t PCS_Power_Req=0;
 uint16_t DCDCSpnt=0;
-uint16_t DCDCAmps=0;
+float DCDCAmps=0;
 uint16_t ACLim=0;
 float ACPwr=0;
 uint16_t ACVolts=0;
@@ -31,6 +31,10 @@ static uint16_t hvSeq = 0;                   //goes up by one for every accepted
 static float    hvMux4 = 0;                  //last HV reading from the "page 4" frame, used to sanity check "page 6"
 static uint16_t hvMux4Age10ms = AGE_NEVER;   //age of that page 4 reading
 static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading from the PCS itself
+
+//--- DC-DC status (message 0x224) bookkeeping ---
+static uint16_t dcdcAge10ms = AGE_NEVER;     //time since the last 0x224 message
+static bool     dcdcFaultNow = false;        //true while the PCS says its DC-DC is faulted
 float LVVolts=0;
 float DCDCPwr=0;
 int16_t TempLocal=0;
@@ -93,14 +97,23 @@ void PCSCan::handle224(uint32_t data[2])  //DCDC Info
 
 {
     uint8_t* bytes = (uint8_t*)data;
+    uint16_t word = bytes[1]<<8 | bytes[0];
 
-
-    DCDCAmps = (((bytes[3]<<8 | bytes[2])&0xFFF)*0.1);//dcdc actual current. 12 bit unsigned int in bits 16-27. scale 0.1.
+    DCDCAmps = (((bytes[3]<<8 | bytes[2])&0xFFF)*0.1f);//dcdc actual current. 12 bit unsigned int in bits 16-27. scale 0.1.
     Param::SetFloat(Param::idcdc, DCDCAmps);
     DCDCPwr=DCDCAmps*LVVolts;
     Param::SetFloat(Param::powerdcdc, DCDCPwr);
 
-
+    //DC-DC state and fault information, so we can see (and react to) the PCS switching its DC-DC off.
+    //The bit positions and the meaning of the numbers come from the public Tesla Model 3 CAN database.
+    uint8_t dcdcState = (word>>6) & 0x0F;      //bits 6-9: 0=Idle, 1=12V charge, 2=Precharge start, 3=Precharge, 4=HV active, 5=Shutdown, 6=Error
+    uint8_t dcdcSub   = (word>>10) & 0x1F;     //bits 10-14: detailed sub state, 12, 13, 14 and 16 are the various "faulted" sub states
+    bool    dcdcFltBit = (word>>15) & 1;       //bit 15: the PCS's own "DC-DC faulted" flag
+    dcdcFaultNow = dcdcFltBit || dcdcState == 6 || dcdcSub == 12 || dcdcSub == 13 || dcdcSub == 14 || dcdcSub == 16;
+    dcdcAge10ms = 0;
+    Param::SetInt(Param::DCDCState, dcdcState);
+    Param::SetInt(Param::DCDCSub, dcdcSub);
+    Param::SetInt(Param::DCDCFault, dcdcFltBit);
 }
 
 void PCSCan::handle264(uint32_t data[2])  //PCS Chg Line Status
@@ -311,11 +324,18 @@ void PCSCan::Tick10ms()
     if (hvAge10ms < AGE_NEVER) hvAge10ms++;
     if (hvMux4Age10ms < AGE_NEVER) hvMux4Age10ms++;
     if (lvAge10ms < AGE_NEVER) lvAge10ms++;
+    if (dcdcAge10ms < AGE_NEVER) dcdcAge10ms++;
 }
 
 uint16_t PCSCan::HvAge10ms()
 {
     return hvAge10ms;
+}
+
+//True when the PCS reports a DC-DC fault in a recent 0x224 message (less than 1 s old).
+bool PCSCan::DcdcFault()
+{
+    return dcdcFaultNow && dcdcAge10ms < 100;
 }
 
 uint16_t PCSCan::HvSeq()
@@ -399,15 +419,21 @@ static uint16_t HvForPcs()
 void PCSCan::Msg22A()
 {
    //HVP PCS control.
-   uint8_t activate = Param::GetInt(Param::activate);
+   //What we tell the PCS here now follows what the two enable pins are really doing, so the message and the
+   //pins can never disagree. (The old code used the "activate" parameter, which in drive mode claimed the
+   //charger was enabled although its pin was off, and could not show a DC-DC restart.)
+   //Both pins are active low: pin low = enabled.
    uint16_t hv = HvForPcs();   //the HV voltage we report: external if available, otherwise the PCS's own reading
+   bool chargerOn = !DigIo::chena_out.Get();
+   bool dcdcOn = !DigIo::dcdcena_out.Get();
+   uint8_t control = 0x0;                  //bits 0-1: 0 = shutdown, 1 = support (run)
+   if (chargerOn || dcdcOn) control |= 0x1;
+   if (chargerOn) control |= 0x4;          //bit 2: charger hardware enabled
+   if (dcdcOn) control |= 0x8;             //bit 3: DC-DC hardware enabled
    uint8_t bytes[4];
    bytes[0]=0x00;//precharge request voltage. 16 bit signed int. scale 0.1. Bytes 0 and 1.
    bytes[1]=0x00;
-   if(activate==0)bytes[2]=(hv&0xF)<<4 | 0x0;//Shutdown both chg and dcdc
-   if(activate==1)bytes[2]=(hv&0xF)<<4 | 0x5;//Charger en
-   if(activate==2)bytes[2]=(hv&0xF)<<4 | 0x9;//DCDC en
-   if(activate==3)bytes[2]=(hv&0xF)<<4 | 0xD;//Charger en and DCDC en
+   bytes[2]=(hv&0xF)<<4 | control;
    bytes[3]=(hv>>4)&0x7F;//HV voltage is an 11 bit number in bits 20-30, so only 7 bits go in this byte. 0x177 = 375v.
    Can::GetInterface(0)->Send(0x22A, (uint32_t*)bytes,4);
 }

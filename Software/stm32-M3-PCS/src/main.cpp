@@ -45,6 +45,7 @@ static uint8_t PreChTmr=30;//precharge delay of 3 seconds before light off dcdc 
 static uint16_t ChgPower=0;
 static uint8_t pwrDntmr=10;
 static bool ZeroPower=false;
+static bool DcdcRestarting=false;//true while DcdcRecovery() is holding the DC-DC switched off on purpose
 
 static void EvseRead()
 {
@@ -200,11 +201,42 @@ static bool CheckDelay()
 
 
 
+//A simple "input filter". An input only changes its filtered state after the raw input has disagreed with it
+//for several readings in a row. One noisy reading (a spike on a long wire, a contact bounce) is ignored.
+//This runs once every 100 ms, so "5" below means 0.5 seconds.
+struct InputFilter
+{
+   bool state;      //the filtered (trusted) value
+   uint8_t count;   //how many readings in a row have disagreed with it
+};
+
+static bool Filter(InputFilter& f, bool raw, uint8_t readingsToTurnOn, uint8_t readingsToTurnOff)
+{
+   if (raw == f.state)
+   {
+      f.count = 0;
+   }
+   else
+   {
+      f.count++;
+      if (f.count >= (raw ? readingsToTurnOn : readingsToTurnOff))
+      {
+         f.state = raw;
+         f.count = 0;
+      }
+   }
+   return f.state;
+}
+
 static void PCSEnable()
 {
- bool enable = DigIo::enable_in.Get();
+ static InputFilter enableFilter = { false, 0 };
+ static InputFilter driveFilter = { false, 0 };
+ //Charge enable: on after 2 readings (0.2 s), off after 5 readings (0.5 s).
+ bool enable = Filter(enableFilter, DigIo::enable_in.Get(), 2, 5);
  Param::SetInt(Param::enable, enable);
- bool Drv_en = DigIo::d2_in.Get();
+ //Drive enable: same. A single noisy reading used to shut the whole PCS down and restart it straight away.
+ bool Drv_en = Filter(driveFilter, DigIo::d2_in.Get(), 2, 5);
  Param::SetInt(Param::Drive_En, Drv_en);
 
 }
@@ -256,7 +288,10 @@ static void ChargerStateMachine()
          DigIo::pcsena_out.Set();
          DigIo::chena_out.Set();//charger off
          Param::SetInt(Param::opmode, 2);
-         DigIo::dcdcena_out.Clear();
+         if (DcdcRestarting)
+            DigIo::dcdcena_out.Set();//DC-DC is being restarted (see DcdcRecovery), keep its enable line off for now
+         else
+            DigIo::dcdcena_out.Clear();
          CAN_Enable=true;
          if (!Param::GetBool(Param::Drive_En)) state = OFF;
          break;
@@ -317,6 +352,79 @@ static void ChargerStateMachine()
    Param::SetInt(Param::state, state);
 }
 
+
+//Restart the DC-DC converter when the PCS reports it as faulted.
+//Before, once the PCS latched a DC-DC fault (for example after a sudden HV voltage dip on hard acceleration or
+//regen) we kept asking it to run and it stayed off until the car was switched off and on again.
+//Now, in drive mode only: if the PCS reports a DC-DC fault for 1 s in a row, we switch the DC-DC off for 3 s
+//(enable line and CAN request together, like the real car's HV controller does) and then ask for it again.
+//After the restart we wait 10 s before judging it. At most 5 restarts in a row are tried; the count is cleared
+//once the DC-DC has been healthy for 60 s, or when drive mode is left.
+//The 1 s / 3 s / 10 s timings are educated guesses, not measured on a car.
+static void DcdcRecovery()
+{
+   enum { RC_WATCH, RC_OFF, RC_WAIT };
+   const uint8_t maxRetries = 5;
+   static uint8_t rc = RC_WATCH;
+   static uint16_t timer = 0;
+   static uint16_t faultTicks = 0;
+   static uint16_t healthyTicks = 0;
+   static uint8_t retries = 0;
+
+   if (Param::GetInt(Param::state) != DRIVE || !CAN_Enable)
+   {
+      //Not in drive mode: nothing to watch. Start from scratch next time.
+      rc = RC_WATCH;
+      faultTicks = 0;
+      healthyTicks = 0;
+      retries = 0;
+      DcdcRestarting = false;
+      Param::SetInt(Param::dcdcretry, 0);
+      return;
+   }
+
+   switch (rc)
+   {
+      case RC_WATCH:
+         if (PCSCan::DcdcFault())
+         {
+            healthyTicks = 0;
+            if (faultTicks < 1000) faultTicks++;
+         }
+         else
+         {
+            faultTicks = 0;
+            if (healthyTicks < 1000) healthyTicks++;
+            if (healthyTicks >= 600) retries = 0;   //60 s of good health: forget earlier restarts
+         }
+         if (faultTicks >= 10 && retries < maxRetries)
+         {
+            retries++;
+            faultTicks = 0;
+            timer = 30;
+            DcdcRestarting = true;
+            DigIo::dcdcena_out.Set();               //DC-DC off (the CAN request follows this pin automatically)
+            rc = RC_OFF;
+         }
+         break;
+      case RC_OFF:
+         if (--timer == 0)
+         {
+            DcdcRestarting = false;
+            DigIo::dcdcena_out.Clear();             //DC-DC on again
+            timer = 100;
+            rc = RC_WAIT;
+         }
+         break;
+      case RC_WAIT:
+         if (--timer == 0)
+         {
+            rc = RC_WATCH;                          //if it is still faulted we will notice and try again
+         }
+         break;
+   }
+   Param::SetInt(Param::dcdcretry, retries);
+}
 
 uint16_t ChgPwrRamp()
 {
@@ -379,6 +487,7 @@ static void Ms100Task(void)
    PCSEnable();
   // CalcAcCurrentLimit();
    ChargerStateMachine();
+   DcdcRecovery();
    PCSCan::AlertHandler();
 
 

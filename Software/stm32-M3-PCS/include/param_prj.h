@@ -47,7 +47,7 @@
    3. Display values
  */
 //Next param id (increase when adding new parameter!): 24
-//Next value Id: 2053
+//Next value Id: 2057
 /*              category     name         unit       min     max     default id */
 #define PARAM_LIST \
     PARAM_ENTRY(CAT_CHARGER, pacspnt,     "kW",      0,      11,     11,     2  ) \
@@ -107,6 +107,10 @@
     VALUE_ENTRY(cpuload,     "%",     2024 ) \
     VALUE_ENTRY(hvage,       "s",     2051 ) \
     VALUE_ENTRY(udcext,      "V",     2052 ) \
+    VALUE_ENTRY(DCDCState,   DSTATES, 2053 ) \
+    VALUE_ENTRY(DCDCSub,     DSUBS,   2054 ) \
+    VALUE_ENTRY(DCDCFault,   OFFON,   2055 ) \
+    VALUE_ENTRY(dcdcretry,   "dig",   2056 ) \
 
 
 
@@ -115,6 +119,8 @@
 #define CHARGERS     "1=Charger1, 2=Charger2, 4=Charger3"
 #define C_STAT       "0=Init, 1=Idle, 2=Startup, 3=WaitAC, 4=Qualify, 5=Config, 6=Enable, 7=Shutdown, 8=Faulted, 9=CLRFaults"
 #define OFFON        "0=Off, 1=On"
+#define DSTATES      "0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error"
+#define DSUBS        "0=PwrUp, 1=Standby, 2=12vSupport, 3=DisHVBus, 4=PchgFastDis, 5=PchgSlowDis, 6=PchgDwellChg, 7=PchgDwellWait, 8=PchgDIRecov, 9=PchgActive, 10=PchgFltFastDis, 11=Shutdown, 12=12vSupFault, 13=DisHVFault, 14=PchgFault, 15=ClrFaults, 16=Faulted"
 #define CHFLAGS      "0=None, 1=Enabled, 2=Fault, 4=CheckAlive"
 #define TYPES        "0=48A_1P, 1=32A_1P, 2=16A_3P"
 #define GCFG         "0=None, 1=1P, 2=3P, 3=3PD"
