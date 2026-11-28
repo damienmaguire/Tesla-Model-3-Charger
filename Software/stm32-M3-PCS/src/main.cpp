@@ -404,8 +404,6 @@ static void Ms100Task(void)
 void Param::Change(Param::PARAM_NUM paramNum)
 {
 
-   s32fp spnt;
-
    switch (paramNum)
    {
 

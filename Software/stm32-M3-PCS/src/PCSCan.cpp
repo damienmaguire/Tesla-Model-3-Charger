@@ -1,6 +1,12 @@
 #include "PCSCan.h"
 
 
+//Private helper functions of this file. They are declared here (not in PCSCan.h) so that
+//only this file knows about them, which also keeps the compiler from warning about unused functions.
+static uint8_t CalcPCSChecksum(uint8_t *bytes, uint16_t id);
+static int16_t ProcessTemps(uint16_t InVal);
+static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError);
+
 bool mux3b2=true;
 bool mux545=true;
 bool Short2B2=false;
@@ -508,7 +514,7 @@ void PCSCan::AlertHandler()  //Alert handler
 
 }
 
- static uint8_t CalcPCSChecksum(uint8_t *bytes, uint16_t id)
+static uint8_t CalcPCSChecksum(uint8_t *bytes, uint16_t id)
 {
    uint16_t checksum_calc=0;
    for(int b=0; b<7; b++)
