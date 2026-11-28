@@ -41,6 +41,13 @@ public:
     static void handle76C(uint32_t data[2]);
     static void AlertHandler();
 
+    //How old the last good PCS HV reading is, in units of 10 ms (stops counting at 60 s).
+    static uint16_t HvAge10ms();
+    //Goes up by one every time a new good HV reading arrives, so callers can tell new readings from old ones.
+    static uint16_t HvSeq();
+    //Call every 10 ms to keep the age counters running.
+    static void Tick10ms();
+
 
 
 private:

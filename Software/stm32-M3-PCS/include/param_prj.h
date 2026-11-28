@@ -47,7 +47,7 @@
    3. Display values
  */
 //Next param id (increase when adding new parameter!): 24
-//Next value Id: 2051
+//Next value Id: 2053
 /*              category     name         unit       min     max     default id */
 #define PARAM_LIST \
     PARAM_ENTRY(CAT_CHARGER, pacspnt,     "kW",      0,      11,     11,     2  ) \
@@ -105,6 +105,8 @@
     VALUE_ENTRY(PCSAlerts,    ALERTS  ,2029 ) \
     VALUE_ENTRY(PCSAlertCnt,  "dig"  ,2037 ) \
     VALUE_ENTRY(cpuload,     "%",     2024 ) \
+    VALUE_ENTRY(hvage,       "s",     2051 ) \
+    VALUE_ENTRY(udcext,      "V",     2052 ) \
 
 
 

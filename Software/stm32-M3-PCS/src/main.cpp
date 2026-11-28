@@ -336,6 +336,8 @@ return ChgPower;
 
 static void Ms10Task(void)
 {
+    PCSCan::Tick10ms();   //keeps the age of the PCS HV reading up to date (runs whether or not CAN is enabled)
+
     if(CAN_Enable)
     {
     //Send 10ms PCS CAN when enabled.
@@ -371,6 +373,7 @@ static void Ms100Task(void)
    ErrorMessage::SetTime(rtc_get_counter_val());
    Param::SetInt(Param::uptime, rtc_get_counter_val());
    Param::SetFloat(Param::uaux, AnaIn::uaux.Get() / 223.418f);
+   Param::SetFloat(Param::hvage, PCSCan::HvAge10ms() / 100.0f);   //seconds since the PCS last gave us a good HV voltage
    EvseRead();
    //ResetValuesInOffMode();
    PCSEnable();

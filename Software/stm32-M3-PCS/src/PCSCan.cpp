@@ -1,4 +1,5 @@
 #include "PCSCan.h"
+#include <libopencm3/stm32/rtc.h>
 
 
 //Private helper functions of this file. They are declared here (not in PCSCan.h) so that
@@ -10,7 +11,6 @@ static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError);
 bool mux3b2=true;
 bool mux545=true;
 bool Short2B2=false;
-bool Backup2c4=true;
 bool GotDCI=false;
 uint16_t PCS_Power_Req=0;
 uint16_t DCDCSpnt=0;
@@ -19,7 +19,18 @@ uint16_t ACLim=0;
 float ACPwr=0;
 uint16_t ACVolts=0;
 uint16_t ACAmps=0;
-uint16_t HVVolts=375;
+uint16_t HVVolts=375;  //Last good HV (DC link) voltage in whole volts. This is echoed back to the PCS in message 0x22A.
+                       //375 V is only a starting value used until the first real reading arrives.
+
+//--- HV reading freshness bookkeeping (see handle2C4) ---
+//The PCS only reports its HV voltage about once every 2 seconds, so we keep track of how old the
+//last good reading is. Ages are counted in 10 ms steps by PCSCan::Tick10ms().
+static const uint16_t AGE_NEVER = 6000;      //60 s: also used as the "no reading yet" value and as the ceiling
+static uint16_t hvAge10ms = AGE_NEVER;       //age of the last accepted HV reading
+static uint16_t hvSeq = 0;                   //goes up by one for every accepted HV reading (lets main.cpp spot new readings)
+static float    hvMux4 = 0;                  //last HV reading from the "page 4" frame, used to sanity check "page 6"
+static uint16_t hvMux4Age10ms = AGE_NEVER;   //age of that page 4 reading
+static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading from the PCS itself
 float LVVolts=0;
 float DCDCPwr=0;
 int16_t TempLocal=0;
@@ -135,26 +146,69 @@ void PCSCan::handle2A4(uint32_t data[2])  //PCS Temps
 }
 
 
+//A plausible HV battery voltage. 550 V is the "not available" marker in the Tesla CAN database,
+//and anything negative or above it cannot be a real reading.
+static bool HvPlausible(float volts)
+{
+    return volts >= 0.0f && volts < 550.0f;
+}
+
+//Store a new good HV reading and mark it as brand new.
+static void AcceptHv(float volts)
+{
+    HVVolts = (uint16_t)(volts + 0.5f);   //round to the nearest whole volt
+    hvAge10ms = 0;
+    hvSeq++;
+    Param::SetFloat(Param::udc, volts);
+}
+
 void PCSCan::handle2C4(uint32_t data[2])  //PCS Logging
+//The PCS sends this message every 100 ms, but it rotates through about 20 different "pages".
+//Only the low 5 bits of byte 0 say which page it is. The top 3 bits of byte 0 belong to the 12 V
+//reading and change whenever the 12 V changes, so they must be ignored when picking the page.
+//(The old code compared the whole byte with 0xC6/0xE6, so about 1 page in 7 was thrown away and,
+//when the 12 V moved, the HV reading could stop updating altogether.)
+//Each page therefore only comes round about every 2 seconds.
 
 {
     uint8_t* bytes = (uint8_t*)data;
-    mux2C4=(bytes[0]);
-    if((mux2C4==0xE6) || (mux2C4==0xC6))//if in mux 6 grab the info...
+    mux2C4 = bytes[0] & 0x1F;
+
+    if (mux2C4 == 0x04)    //Page 4: HV voltage. This is the one page that carries a valid HV reading on every PCS firmware we have logs for.
     {
-     HVVolts = (((bytes[3]<<8 | bytes[2])&0xFFF)*0.146484); //measured hv voltage. 12 bit unsigned int in bits 16-27. scale 0.146484.
-     LVVolts = ((((bytes[1]<<9 | bytes[0])>>6))*0.0390625f); //measured lv voltage. 10 bit unsigned int in bits 5-14. scale 0.0390626.
-     Backup2c4=false;
+        float hv = ((((bytes[7]<<8 | bytes[6])>>3)&0xFFF)*0.146484f); //measured hv voltage. 12 bit unsigned int in bits 51-62. scale 0.146484.
+        if (HvPlausible(hv))
+        {
+            hvMux4 = hv;
+            hvMux4Age10ms = 0;
+            AcceptHv(hv);
+        }
+        if (lvAge10ms > 500)   //No good 12 V reading from the PCS for 5 s: use our own 12 V measurement instead.
+        {
+            LVVolts = Param::GetFloat(Param::uaux);
+        }
     }
-    else if ((mux2C4==0x04)&&(Backup2c4))//if we dont get HV volts then switch to backup.
+    else if (mux2C4 == 0x06)    //Page 6: on newer PCS firmware this holds the 12 V and HV readings, on older firmware it holds other data.
     {
-     HVVolts = ((((bytes[7]<<8 | bytes[6])>>3)&0xFFF)*0.146484); //measured hv voltage. 12 bit unsigned int in bits 51-62. scale 0.146484.
-     LVVolts = Param::GetFloat(Param::uaux);//In new firmware DCDC LV is not in 0x2C4.
+        float lv = (((bytes[1]<<8 | bytes[0])>>5)&0x3FF)*0.0390625f; //measured lv voltage. 10 bit unsigned int in bits 5-14. scale 0.0390625.
+        if (lv >= 8.0f && lv <= 18.0f)   //Only believe this page if the 12 V value looks like a real 12 V system.
+        {
+            LVVolts = lv;
+            lvAge10ms = 0;
+            //The HV value on this page is an extra reading about 0.2 s after the page 4 one. Only use it if it agrees with
+            //the page 4 reading within 5 V, so a different page layout can never feed us rubbish. (On the 2019 PCS
+            //firmware this page holds other data that looks like 357 V when the pack is really at 371 V.)
+            float hv = ((bytes[3]<<8 | bytes[2])&0xFFF)*0.146484f; //measured hv voltage. 12 bit unsigned int in bits 16-27. scale 0.146484.
+            float diff = hv - hvMux4;
+            if (diff < 0.0f) diff = -diff;
+            if (HvPlausible(hv) && hvMux4Age10ms < 300 && diff <= 5.0f)
+            {
+                AcceptHv(hv);
+            }
+        }
     }
-    Param::SetFloat(Param::udc, HVVolts);
     Param::SetFloat(Param::ulv, LVVolts);
 
-    mux2C4=(bytes[0]&0x1F);
     if(mux2C4==0x00)                    //Calculate total DC output current from all 3 charger modules.
     {
       IOut_PhA=((bytes[4]))*0.1f;
@@ -251,6 +305,24 @@ void PCSCan::handle76C(uint32_t data[2])  //PCS Debug output
 ///////////////////////////////////////////////////////////////////////////////////////
 
 
+//Call this every 10 ms. It makes the "age" counters grow.
+void PCSCan::Tick10ms()
+{
+    if (hvAge10ms < AGE_NEVER) hvAge10ms++;
+    if (hvMux4Age10ms < AGE_NEVER) hvMux4Age10ms++;
+    if (lvAge10ms < AGE_NEVER) lvAge10ms++;
+}
+
+uint16_t PCSCan::HvAge10ms()
+{
+    return hvAge10ms;
+}
+
+uint16_t PCSCan::HvSeq()
+{
+    return hvSeq;
+}
+
 void PCSCan::Msg13D()//Required by post 2020 firmwares. Mirrors some content in 0x23D.
 {
    ACILim=Param::GetInt(Param::iaclim)*2;
@@ -308,18 +380,35 @@ void PCSCan::Msg21D()
    Can::GetInterface(0)->Send(0x21D, (uint32_t*)bytes,8);
 }
 
+//Pick the HV voltage that we report to the PCS in message 0x22A.
+//If a faster HV measurement from somewhere else is mapped onto the "udcext" spot value (for example the
+//inverter or BMS DC bus voltage via the CAN map, see the terminal "can rx" command) and CAN messages are
+//still arriving, that is used. Otherwise it is the last good reading the PCS itself gave us.
+static uint16_t HvForPcs()
+{
+   float ext = Param::GetFloat(Param::udcext);
+   if (ext >= 50.0f && HvPlausible(ext))
+   {
+      //The CAN driver keeps the time of the last mapped message in whole seconds, so "1" means at most about 1-2 s old.
+      uint32_t sinceRx = rtc_get_counter_val() - Can::GetInterface(0)->GetLastRxTimestamp();
+      if (sinceRx <= 1) return (uint16_t)(ext + 0.5f);
+   }
+   return HVVolts;
+}
+
 void PCSCan::Msg22A()
 {
    //HVP PCS control.
    uint8_t activate = Param::GetInt(Param::activate);
+   uint16_t hv = HvForPcs();   //the HV voltage we report: external if available, otherwise the PCS's own reading
    uint8_t bytes[4];
    bytes[0]=0x00;//precharge request voltage. 16 bit signed int. scale 0.1. Bytes 0 and 1.
    bytes[1]=0x00;
-   if(activate==0)bytes[2]=(HVVolts&0xF)<<4 | 0x0;//Shutdown both chg and dcdc
-   if(activate==1)bytes[2]=(HVVolts&0xF)<<4 | 0x5;//Charger en
-   if(activate==2)bytes[2]=(HVVolts&0xF)<<4 | 0x9;//DCDC en
-   if(activate==3)bytes[2]=(HVVolts&0xF)<<4 | 0xD;//Charger en and DCDC en
-   bytes[3]=(HVVolts>>4)&0xFF;//0x17;//Measured hv voltage. 0x177 = 375v.
+   if(activate==0)bytes[2]=(hv&0xF)<<4 | 0x0;//Shutdown both chg and dcdc
+   if(activate==1)bytes[2]=(hv&0xF)<<4 | 0x5;//Charger en
+   if(activate==2)bytes[2]=(hv&0xF)<<4 | 0x9;//DCDC en
+   if(activate==3)bytes[2]=(hv&0xF)<<4 | 0xD;//Charger en and DCDC en
+   bytes[3]=(hv>>4)&0x7F;//HV voltage is an 11 bit number in bits 20-30, so only 7 bits go in this byte. 0x177 = 375v.
    Can::GetInterface(0)->Send(0x22A, (uint32_t*)bytes,4);
 }
 
