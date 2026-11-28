@@ -46,160 +46,12 @@ static uint16_t ChgPower=0;
 static uint8_t pwrDntmr=10;
 static bool ZeroPower=false;
 static bool DcdcRestarting=false;//true while DcdcRecovery() is holding the DC-DC switched off on purpose
-
-static void EvseRead()
-{
-   const int threshProxType1 = 2200;
-   const int threshProx = 3700;
-   const int thresh13A = 3200;
-   const int thresh20A = 2800;
-   const int thresh32A = 1800;
-   const int thresh63A = 1000;
-   int val = AnaIn::cablelim.Get();
-
-   if (timer_get_flag(TIM3, TIM_SR_CC2IF))
-   {
-      //The relationship between duty cycle and maximum current is linear
-      //until 85% = 51A. Above that it becomes non-linear but that is not
-      //relevant for our 10kW charger.
-      float evselim = timer_get_ic_value(TIM3, TIM_IC2) / 10;
-      evselim *= 0.666666f;
-      Param::SetFloat(Param::evselim, evselim);
-   }
-   else
-   {
-      //If no PWM detected, set limit to 0
-      Param::SetInt(Param::evselim, 0);
-   }
-
-   if (Param::GetInt(Param::inputype) == INP_TYPE2)
-   {
-      if (val > threshProx)
-      {
-         Param::SetInt(Param::proximity, 0);
-         Param::SetInt(Param::cablelim, 0);
-      }
-      else
-      {
-         Param::SetInt(Param::proximity, 1);
-
-         if (val > thresh13A)
-         {
-            Param::SetInt(Param::cablelim, 13);
-         }
-         else if (val > thresh20A)
-         {
-            Param::SetInt(Param::cablelim, 20);
-         }
-         else if (val > thresh32A)
-         {
-            Param::SetInt(Param::cablelim, 32);
-         }
-         else if (val > thresh63A)
-         {
-            Param::SetInt(Param::cablelim, 63);
-         }
-      }
-   }
-   else if (Param::GetInt(Param::inputype) == INP_TYPE1)
-   {
-      if (val > threshProxType1)
-      {
-         Param::SetInt(Param::proximity, 0);
-         Param::SetInt(Param::cablelim, 0);
-      }
-      else
-      {
-         Param::SetInt(Param::proximity, 1);
-         Param::SetInt(Param::cablelim, 40);
-      }
-   }
-   else
-   {
-      Param::SetInt(Param::proximity, 0);
-      Param::SetInt(Param::cablelim, 32);
-   }
-}
-
-static void DisableAll()
-{
-   DigIo::hvena_out.Clear();
-   DigIo::acpres_out.Clear();
-   DigIo::evseact_out.Clear();
-   DigIo::pcsena_out.Clear();
-   DigIo::dcdcena_out.Set();
-   DigIo::chena_out.Set();
-   CAN_Enable=false;
-}
-
-static bool IsEvseInput()
-{
-   enum inputs input = (enum inputs)Param::GetInt(Param::inputype);
-   return input == INP_TYPE1 || input == INP_TYPE2 || input == INP_TYPE2_3P || input == INP_TYPE2_AUTO;
-}
-
-static bool CheckStartCondition()
-{
-   return (IsEvseInput() && Param::GetBool(Param::proximity) && Param::Get(Param::cablelim) > FP_FROMFLT(1.4) && Param::GetBool(Param::enable)) ||
-         (!IsEvseInput() && Param::GetBool(Param::enable));
-
-}
-
-static bool CheckVoltage()
-{
-   static int timeout = 0;
-
-   if (Param::Get(Param::udc) > Param::Get(Param::udclim))
-   {
-      timeout++;
-   }
-   else
-   {
-      timeout = 0;
-   }
-
-   return timeout > 10;
-}
-
-static bool CheckChargerFaults()
-{
-    return 0;
-}
-
-static bool CheckUnplugged()
-{
-   return IsEvseInput() && !Param::GetBool(Param::proximity);
-}
-
-
-static bool CheckTimeout()
-{
-   uint32_t now = rtc_get_counter_val();
-   uint32_t timeout = Param::GetInt(Param::timelim);
-
-
-   timeout *= 60;
-
-   return timeout > 0 && (now - startTime) > timeout;
-}
-
-static bool CheckDelay()
-{
-   uint32_t now = rtc_get_counter_val();
-   uint32_t start = Param::GetInt(Param::timedly) * 60;
-   if(start<60)
-   {
-       return 1;
-   }
-   else
-   {
-       return start > 0 && (now - startTime) > start;
-   }
-
-}
-
-
-
+//Why the charger last went to STOP. Shown in the spot value "laststop".
+enum stopreasons { STOP_NONE, STOP_ENABLE, STOP_UNPLUG, STOP_OVERV, STOP_TIMEOUT, STOP_FAULT };
+static uint8_t stopReason=STOP_NONE;
+static uint16_t recoverTmr=0;   //counts 100 ms steps while the inputs are good again after a stop
+static uint8_t restartCnt=0;    //how many automatic restarts have been done since the cable was plugged in
+static uint16_t runTicks=0;     //counts 100 ms steps of steady charging
 
 //A simple "input filter". An input only changes its filtered state after the raw input has disagreed with it
 //for several readings in a row. One noisy reading (a spike on a long wire, a contact bounce) is ignored.
@@ -227,6 +79,203 @@ static bool Filter(InputFilter& f, bool raw, uint8_t readingsToTurnOn, uint8_t r
    }
    return f.state;
 }
+
+static void EvseRead()
+{
+   const int threshProxType1 = 2200;
+   const int threshProx = 3700;
+   const int thresh13A = 3200;
+   const int thresh20A = 2800;
+   const int thresh32A = 1800;
+   const int thresh63A = 1000;
+   int val = AnaIn::cablelim.Get();
+
+   if (timer_get_flag(TIM3, TIM_SR_CC2IF))
+   {
+      //Pilot signal: its duty cycle (in percent) tells us how much current the charging station allows.
+      //The standard (IEC 61851 / SAE J1772) says: between 10% and 85% duty, amps = duty% x 0.6
+      //(for example 26.7% = 16 A, 53.3% = 32 A). Above 85% duty it becomes amps = (duty% - 64) x 2.5.
+      //The old code used x 0.6667 which over-reported the limit by about 11%.
+      float duty = timer_get_ic_value(TIM3, TIM_IC2) / 10.0f;
+      float evselim;
+      if (duty > 85.0f)
+         evselim = (duty - 64.0f) * 2.5f;
+      else
+         evselim = duty * 0.6f;
+      Param::SetFloat(Param::evselim, evselim);
+   }
+   else
+   {
+      //If no PWM detected, set limit to 0
+      Param::SetInt(Param::evselim, 0);
+   }
+
+   //Cable plug (proximity) detection. First work out what the voltage on the proximity pin says right now...
+   static InputFilter proxFilter = { false, 0 };
+   bool rawProx = false;
+   int rawLim = -1;    //-1 means "this reading does not tell us the cable rating, keep the old one"
+   bool manual = false;
+
+   if (Param::GetInt(Param::inputype) == INP_TYPE2)
+   {
+      if (val > threshProx)
+      {
+         rawProx = false;
+      }
+      else
+      {
+         rawProx = true;
+
+         if (val > thresh13A)
+         {
+            rawLim = 13;
+         }
+         else if (val > thresh20A)
+         {
+            rawLim = 20;
+         }
+         else if (val > thresh32A)
+         {
+            rawLim = 32;
+         }
+         else if (val > thresh63A)
+         {
+            rawLim = 63;
+         }
+      }
+   }
+   else if (Param::GetInt(Param::inputype) == INP_TYPE1)
+   {
+      if (val > threshProxType1)
+      {
+         rawProx = false;
+      }
+      else
+      {
+         rawProx = true;
+         rawLim = 40;
+      }
+   }
+   else
+   {
+      manual = true;
+      Param::SetInt(Param::proximity, 0);
+      Param::SetInt(Param::cablelim, 32);
+   }
+
+   //...then only believe a change after it has lasted 3 readings in a row (0.3 s), so a short spike on the proximity
+   //wire can no longer look like "plug pulled" and stop the charge. A real unplug is still noticed within 0.3 s.
+   if (!manual)
+   {
+      bool prox = Filter(proxFilter, rawProx, 3, 3);
+      Param::SetInt(Param::proximity, prox);
+
+      if (!prox)
+         Param::SetInt(Param::cablelim, 0);
+      else if (rawLim >= 0)
+         Param::SetInt(Param::cablelim, rawLim);
+   }
+}
+
+static void DisableAll()
+{
+   DigIo::hvena_out.Clear();
+   DigIo::acpres_out.Clear();
+   DigIo::evseact_out.Clear();
+   DigIo::pcsena_out.Clear();
+   DigIo::dcdcena_out.Set();
+   DigIo::chena_out.Set();
+   CAN_Enable=false;
+}
+
+static bool IsEvseInput()
+{
+   enum inputs input = (enum inputs)Param::GetInt(Param::inputype);
+   return input == INP_TYPE1 || input == INP_TYPE2 || input == INP_TYPE2_3P || input == INP_TYPE2_AUTO;
+}
+
+static bool CheckStartCondition()
+{
+   return (IsEvseInput() && Param::GetBool(Param::proximity) && Param::Get(Param::cablelim) > FP_FROMFLT(1.4) && Param::GetBool(Param::enable)) ||
+         (!IsEvseInput() && Param::GetBool(Param::enable));
+
+}
+
+//Over-voltage check: is the pack voltage above the limit "udclim"?
+//The PCS only tells us its HV voltage about once every 2 seconds. The old code counted 100 ms steps, so ONE
+//reading above the limit was counted as 2 s worth and stopped the charge, and the charge then stayed stopped.
+//Now we only count NEW readings (not the same old one again), and it takes 3 new readings above the limit in a
+//row (roughly 4-6 s) to stop. One reading at or below the limit starts the count again. If no good reading has
+//arrived for 5 s we cannot judge, so nothing changes.
+static uint16_t overVoltLastSeq = 0;
+static uint8_t overVoltHits = 0;
+
+static void ResetVoltageCheck()
+{
+   overVoltHits = 0;
+   overVoltLastSeq = PCSCan::HvSeq();
+}
+
+static bool CheckVoltage()
+{
+   if (PCSCan::HvAge10ms() > 500) return false;
+
+   uint16_t seq = PCSCan::HvSeq();
+   if (seq != overVoltLastSeq)
+   {
+      overVoltLastSeq = seq;
+      if (Param::GetFloat(Param::udc) > Param::GetFloat(Param::udclim))
+      {
+         if (overVoltHits < 255) overVoltHits++;
+      }
+      else
+      {
+         overVoltHits = 0;
+      }
+   }
+
+   return overVoltHits >= 3;
+}
+
+static bool CheckChargerFaults()
+{
+    return 0;
+}
+
+static bool CheckUnplugged()
+{
+   return IsEvseInput() && !Param::GetBool(Param::proximity);
+}
+
+
+static bool CheckTimeout()
+{
+   uint32_t now = rtc_get_counter_val();
+   uint32_t timeout = Param::GetInt(Param::timelim);
+
+
+   timeout *= 60;
+
+   return timeout > 0 && (now - startTime) > timeout;
+}
+
+static bool CheckDelay()
+{
+   uint32_t now = rtc_get_counter_val();
+   int32_t start = Param::GetInt(Param::timedly) * 60;   //signed on purpose: the default of -1 means "no delay"
+   if(start<60)
+   {
+       return 1;
+   }
+   else
+   {
+       return (int32_t)(now - startTime) > start;
+   }
+
+}
+
+
+
 
 static void PCSEnable()
 {
@@ -262,6 +311,10 @@ static void ChargerStateMachine()
          PreChTmr=Param::GetInt(Param::PreChT)*10;//reset precharge tmer
          pwrDntmr=10;//reset powerdown timer
          ZeroPower=true;//charger power =0 in off.
+         recoverTmr=0;
+         ResetVoltageCheck();//forget any earlier over-voltage readings
+         runTicks=0;
+         if (CheckUnplugged()) restartCnt=0;//new cable plugged in later: allow automatic restarts again
          if (CheckStartCondition())
          {
             startTime = rtc_get_counter_val();
@@ -315,9 +368,27 @@ static void ChargerStateMachine()
          DigIo::acpres_out.Set();
          ZeroPower=false;//release zero charger power clamp
           }
-         if (CheckVoltage() || CheckTimeout())
+         if (PCS_CHG_Status==6)//PCS is charging
+         {
+            if (runTicks<65535) runTicks++;
+            if (runTicks>=3000) restartCnt=0;//5 minutes of steady charging: forget earlier automatic restarts
+         }
+         else
+         {
+            runTicks=0;
+         }
+         if (CheckVoltage())
+         {
+             //Pack voltage over the limit. This is the normal "battery full" end of a charge, so it stays stopped
+             //(it is not restarted automatically) until the cable is pulled or the enable input is cycled.
+             ZeroPower=true;
+             stopReason=STOP_OVERV;
+             state = STOP;
+         }
+         else if (CheckTimeout())
          {
              ZeroPower=true;
+             stopReason=STOP_TIMEOUT;
              state = STOP;
          }
 
@@ -326,15 +397,22 @@ static void ChargerStateMachine()
             ZeroPower=true;
             DigIo::acpres_out.Clear();
             DigIo::evseact_out.Clear();
+            if (state != STOP) stopReason=STOP_UNPLUG;
             state = STOP;
          }
          if (CheckChargerFaults())
          {
             ZeroPower=true;
             DigIo::acpres_out.Clear();
+            if (state != STOP) stopReason=STOP_FAULT;
             state = STOP;
          }
-         if (!Param::GetBool(Param::enable)) state = STOP;
+         if (!Param::GetBool(Param::enable))
+         {
+            //The enable input has been low for 0.5 s (it is filtered, see PCSEnable).
+            if (state != STOP) stopReason=STOP_ENABLE;
+            state = STOP;
+         }
          break;
       case STOP:
          ZeroPower=true;
@@ -343,12 +421,35 @@ static void ChargerStateMachine()
          {
          DisableAll();
          Param::SetInt(Param::opmode, 0);
-         if (CheckUnplugged()) state = OFF;
+         if (CheckUnplugged())
+         {
+            state = OFF;
+         }
+         else if ((stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG) && restartCnt<5 && CheckStartCondition())
+         {
+            //The charge was stopped because the enable input or the cable signal dropped out, and both are
+            //good again. Before, the charger stayed stopped until the cable was pulled out and plugged back in.
+            //Now, once everything has been good for 5 s, go back to OFF, which starts a complete clean start-up
+            //(HV on, precharge wait, PCS enable, CAN, charge). Not more than 5 times per cable plug-in.
+            recoverTmr++;
+            if (recoverTmr>=50)
+            {
+               recoverTmr=0;
+               restartCnt++;
+               state = OFF;
+            }
+         }
+         else
+         {
+            recoverTmr=0;
+         }
          }
 
          break;
    }
 
+   Param::SetInt(Param::laststop, stopReason);
+   Param::SetInt(Param::chgrestart, restartCnt);
    Param::SetInt(Param::state, state);
 }
 
