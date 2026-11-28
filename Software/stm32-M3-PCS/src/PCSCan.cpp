@@ -35,6 +35,7 @@ static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading
 //--- DC-DC status (message 0x224) bookkeeping ---
 static uint16_t dcdcAge10ms = AGE_NEVER;     //time since the last 0x224 message
 static bool     dcdcFaultNow = false;        //true while the PCS says its DC-DC is faulted
+static uint8_t  dcdcStateNow = 0;            //last DCDCState from 0x224 (4 = HV active)
 float LVVolts=0;
 float DCDCPwr=0;
 int16_t TempLocal=0;
@@ -111,6 +112,7 @@ void PCSCan::handle224(uint32_t data[2])  //DCDC Info
     uint8_t dcdcSub   = (word>>10) & 0x1F;     //bits 10-14: detailed sub state, 12, 13, 14 and 16 are the various "faulted" sub states
     bool    dcdcFltBit = (word>>15) & 1;       //bit 15: the PCS's own "DC-DC faulted" flag
     dcdcFaultNow = dcdcFltBit || dcdcState == 6 || dcdcSub == 12 || dcdcSub == 13 || dcdcSub == 14 || dcdcSub == 16;
+    dcdcStateNow = dcdcState;
     dcdcAge10ms = 0;
     Param::SetInt(Param::DCDCState, dcdcState);
     Param::SetInt(Param::DCDCSub, dcdcSub);
@@ -337,6 +339,13 @@ uint16_t PCSCan::HvAge10ms()
 bool PCSCan::DcdcFault()
 {
     return dcdcFaultNow && dcdcAge10ms < 100;
+}
+
+//True when the last 0x224 message is less than 1 s old and the DC-DC is in "HV active" (state 4).
+//Any other state, or a missing 0x224, means the converter is not actually supporting the 12 V system.
+bool PCSCan::DcdcHvActive()
+{
+    return dcdcAge10ms < 100 && dcdcStateNow == 4;
 }
 
 uint16_t PCSCan::HvSeq()

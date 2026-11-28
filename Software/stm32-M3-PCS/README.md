@@ -4,6 +4,8 @@
 
 28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. Nothing here has been run on a PCS or a car yet.
 
+The later commits on this branch also restart the DC-DC if it drops out without a fault bit (including while charging), and restart a charge that is still below the HV cut-off but has delivered no current for `nocurT` seconds (default 30).
+
 # What changed
 
 ## Fault 1: DC-DC dropouts on acceleration and regen
@@ -23,7 +25,8 @@ Now:
 ## Fault 2: charging stops after a few hundred watt-hours
 
 - The cable-plug (proximity) signal is filtered: a change must last 3 readings (0.3 s). The charge enable input uses the same filter as above (off after 0.5 s).
-- STOP is no longer a dead end. If the charge stopped because the enable input or the plug signal dropped out, and both have been good for 5 seconds, the charger does a complete clean restart (HV on, precharge wait, PCS enable, CAN, charge). At most 5 automatic restarts per cable plug-in; the count clears after 5 minutes of steady charging.
+- STOP is no longer a dead end. If the charge stopped because the enable input or the plug signal dropped out, or because current disappeared while still below the HV cut-off, and the inputs have been good for 5 seconds, the charger does a complete clean restart (HV on, precharge wait, PCS enable, CAN, charge). At most 5 automatic restarts per cable plug-in (spot value `chgrestart`); the count clears after 5 minutes of steady charging.
+- If the charger is running, the station is allowing current, the pack voltage is still at least 5 V below `udclim`, and both `idc` and `iac` have been below 0.5 A for `nocurT` seconds (default 30), the controller shuts the PCS down over CAN for 3 seconds (message 0x22A), then runs the same clean start. This is meant to catch a charge that quietly stops after a few hundred watt-hours. Set `nocurT` to 0 to turn this off. The 5 V margin is there so an end-of-charge taper is not mistaken for a stall.
 - Over-voltage (battery full) and the time limit deliberately stay stopped. They are not restarted automatically. The PCS has no voltage control of its own, so auto-restarting would defeat end-of-charge.
 - The over-voltage check now counts only new HV readings from the PCS (they arrive about every 2 seconds) and needs 3 in a row above `udclim`. A stale reading can no longer stop the charge, and no fresh reading for 5 seconds means no decision.
 - Pilot (EVSE) current uses the standard formula: duty % × 0.6 (it was × 0.6667, about 11% too high), plus the standard formula above 85% duty.
@@ -38,20 +41,22 @@ Now:
 - The alert log no longer writes past the end of its 10-entry array.
 - The `state` labels now match the code. STOP is 7.
 
-# New spot values
+# New parameter and spot values
 
-These are display-only. No new saved parameters were added, so existing settings stay valid.
+One new saved parameter was added. Existing settings stay valid; `nocurT` will come up at its default of 30 seconds.
 
-| Name | ID | Meaning |
-|---|---|---|
-| `hvage` | 2051 | Seconds since the last good PCS HV reading (60 means none yet) |
-| `udcext` | 2052 | Optional external HV voltage, in volts (see below) |
-| `DCDCState` | 2053 | 0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error |
-| `DCDCSub` | 2054 | DC-DC sub-state. 12, 13, 14 and 16 are the various “faulted” sub-states |
-| `DCDCFault` | 2055 | The PCS's own DC-DC fault flag, 0=Off, 1=On |
-| `dcdcretry` | 2056 | How many DC-DC restarts have been tried this drive |
-| `laststop` | 2057 | Why the charge last stopped: 0=None, 1=EnableLost, 2=Unplugged, 3=OverVolt, 4=Timeout, 5=Fault |
-| `chgrestart` | 2058 | Automatic charge restarts this cable plug-in |
+| Name | ID | Type | Meaning |
+|---|---|---|---|
+| `nocurT` | 24 | Parameter | Seconds of no charge current before a clean restart. Default 30. Range 0–600. Set to 0 to disable. |
+| `hvage` | 2051 | Spot | Seconds since the last good PCS HV reading (60 means none yet) |
+| `udcext` | 2052 | Spot | Optional external HV voltage, in volts (see below) |
+| `DCDCState` | 2053 | Spot | 0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error |
+| `DCDCSub` | 2054 | Spot | DC-DC sub-state. 12, 13, 14 and 16 are the various “faulted” sub-states |
+| `DCDCFault` | 2055 | Spot | The PCS's own DC-DC fault flag, 0=Off, 1=On |
+| `dcdcretry` | 2056 | Spot | How many DC-DC restarts have been tried this drive or charge |
+| `laststop` | 2057 | Spot | Why the charge last stopped: 0=None, 1=EnableLost, 2=Unplugged, 3=OverVolt, 4=Timeout, 5=Fault, 6=NoCurrent |
+| `chgrestart` | 2058 | Spot | Automatic charge restarts this cable plug-in (shared by enable, unplug and no-current restarts) |
+| `zerocur` | 2059 | Spot | Seconds the charge has been sitting below the HV cut-off with essentially no current. Resets when current flows, or when the other stall conditions are not met. |
 
 # Using an external HV voltage (`udcext`)
 
@@ -88,7 +93,8 @@ save
 Nothing in this branch has been run on a PCS or a car. Please check:
 
 - `hvage` stays under about 2.5 s while driving. If you have mapped `udcext`, confirm that the HV sent in 0x22A now follows your inverter or BMS, not the slower PCS reading.
-- The DC-DC restart: the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull.
+- The DC-DC restart: the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 2 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull, and also while charging if the DC-DC is enabled. A silent drop-out (state not 4, no fault bit) should now restart after 2 seconds, once the 10 second start-up grace has passed.
+- A charge that stops sending current while still below `udclim`: watch `zerocur`, `laststop` (6 = NoCurrent), `chgrestart`, `idc` and `iac`. Confirm it does not restart when the pack is within 5 V of `udclim`, or when you set `nocurT` to 0. A no-current restart briefly turns the DC-DC off as well (a full 0x22A shutdown for 3 seconds), so check the 12 V rail during that wait.
 - 12 V output, now that 0x3A1 has a valid checksum. The PCS may start following the `udcdc` parameter (default 14.0 V) where it may have been ignoring a bad checksum.
 - Charging after the 0x2B2 fix: byte 2 is now 0x02 when charging, and the power request follows the ramp in 10 W steps instead of 256 W steps. This is one line to revert if charging misbehaves.
 - A possible shutdown request in 0x22A for up to 100 ms when CAN first turns on, because the pins are set a tick later.
@@ -112,4 +118,4 @@ Now you can compile stm32-<yourname> by typing
 
 And upload it to your board using a JTAG/SWD adapter, the updater.py script or the esp8266 web interface.
 
-This branch was built with arm-none-eabi-gcc 14.2.1 (14.2.1 was what was available; 10.3.1 was not). The build had no warnings with the Makefile's `-Wall -Wextra -pedantic`. Firmware size is about 27.6 KB of flash. No binaries are committed on this branch.
+This branch was built with arm-none-eabi-gcc 14.2.1 (14.2.1 was what was available; 10.3.1 was not). The build had no warnings with the Makefile's `-Wall -Wextra -pedantic`. No binaries are committed on this branch.

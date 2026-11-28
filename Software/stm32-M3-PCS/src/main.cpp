@@ -47,11 +47,12 @@ static uint8_t pwrDntmr=10;
 static bool ZeroPower=false;
 static bool DcdcRestarting=false;//true while DcdcRecovery() is holding the DC-DC switched off on purpose
 //Why the charger last went to STOP. Shown in the spot value "laststop".
-enum stopreasons { STOP_NONE, STOP_ENABLE, STOP_UNPLUG, STOP_OVERV, STOP_TIMEOUT, STOP_FAULT };
+enum stopreasons { STOP_NONE, STOP_ENABLE, STOP_UNPLUG, STOP_OVERV, STOP_TIMEOUT, STOP_FAULT, STOP_NOCUR };
 static uint8_t stopReason=STOP_NONE;
 static uint16_t recoverTmr=0;   //counts 100 ms steps while the inputs are good again after a stop
 static uint8_t restartCnt=0;    //how many automatic restarts have been done since the cable was plugged in
 static uint16_t runTicks=0;     //counts 100 ms steps of steady charging
+static uint16_t noCurTicks=0;   //counts 100 ms steps of "should be charging, but current is ~0"
 
 //A simple "input filter". An input only changes its filtered state after the raw input has disagreed with it
 //for several readings in a row. One noisy reading (a spike on a long wire, a contact bounce) is ignored.
@@ -242,6 +243,45 @@ static bool CheckChargerFaults()
     return 0;
 }
 
+//"The charger is running, below the HV cut-off, but not delivering current."
+//Used to restart a charge that has quietly stopped (the original "a few hundred Wh then no current" fault).
+//Returns true once that has lasted for nocurT seconds (default 30). Setting nocurT to 0 turns this off.
+//We only count when all of these are true:
+//- the charger is enabled and the cable is still plugged in (or we are on a manual input)
+//- the charging station is allowing current (at least 6 A on the pilot). On a manual input there is no pilot, so this is skipped.
+//- we have a fresh pack voltage that is still at least 5 V below udclim, so an end-of-charge taper is not mistaken for a stall
+//- we are asking for at least a little power (pacspnt at least 0.2 kW)
+//- both the DC output current (idc) and the AC line current (iac) are near zero (below 0.5 A). If either is above that, we are still charging.
+static bool CheckNoCurrent()
+{
+   int limit = Param::GetInt(Param::nocurT);
+   if (limit <= 0)
+   {
+      noCurTicks = 0;
+      return false;
+   }
+
+   bool chargerOn = !DigIo::chena_out.Get() && !ZeroPower;
+   bool plugged = !IsEvseInput() || Param::GetBool(Param::proximity);
+   bool evseOk = !IsEvseInput() || Param::GetFloat(Param::evselim) >= 6.0f;
+   bool hvFresh = PCSCan::HvAge10ms() <= 500;
+   bool belowCutoff = hvFresh && (Param::GetFloat(Param::udc) < (Param::GetFloat(Param::udclim) - 5.0f));
+   bool wantPower = Param::GetFloat(Param::pacspnt) >= 0.2f;
+   bool haveCurrent = (Param::GetFloat(Param::idc) > 0.5f) || (Param::GetFloat(Param::iac) > 0.5f);
+
+   if (chargerOn && plugged && evseOk && belowCutoff && wantPower && !haveCurrent)
+   {
+      if (noCurTicks < 60000) noCurTicks++;
+   }
+   else
+   {
+      noCurTicks = 0;
+   }
+
+   return noCurTicks >= (uint16_t)(limit * 10);
+}
+
+
 static bool CheckUnplugged()
 {
    return IsEvseInput() && !Param::GetBool(Param::proximity);
@@ -315,6 +355,7 @@ static void ChargerStateMachine()
          ResetVoltageCheck();//forget any earlier over-voltage readings
          runTicks=0;
          if (CheckUnplugged()) restartCnt=0;//new cable plugged in later: allow automatic restarts again
+         noCurTicks=0;
          if (CheckStartCondition())
          {
             startTime = rtc_get_counter_val();
@@ -413,6 +454,20 @@ static void ChargerStateMachine()
             if (state != STOP) stopReason=STOP_ENABLE;
             state = STOP;
          }
+         if (state == EVSEACTIVATE && CheckNoCurrent())
+         {
+            //Charge has been sitting below the HV cut-off with essentially no current for nocurT seconds.
+            //Ask the PCS to shut down over CAN (both enable pins off, so 0x22A is a shutdown request),
+            //keep CAN running for 3 s so that message actually goes out, then do a complete clean start.
+            ZeroPower=true;
+            stopReason=STOP_NOCUR;
+            pwrDntmr=30;
+            DigIo::chena_out.Set();
+            DigIo::dcdcena_out.Set();
+            DigIo::acpres_out.Clear();
+            DigIo::evseact_out.Clear();
+            state = STOP;
+         }
          break;
       case STOP:
          ZeroPower=true;
@@ -425,12 +480,13 @@ static void ChargerStateMachine()
          {
             state = OFF;
          }
-         else if ((stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG) && restartCnt<5 && CheckStartCondition())
+         else if ((stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG || stopReason==STOP_NOCUR) && restartCnt<5 && CheckStartCondition())
          {
-            //The charge was stopped because the enable input or the cable signal dropped out, and both are
-            //good again. Before, the charger stayed stopped until the cable was pulled out and plugged back in.
-            //Now, once everything has been good for 5 s, go back to OFF, which starts a complete clean start-up
+            //The charge was stopped because the enable input or the plug signal dropped out, or because
+            //current disappeared while we were still below the HV cut-off, and the inputs are good again.
+            //Once everything has been good for 5 s, go back to OFF, which starts a complete clean start-up
             //(HV on, precharge wait, PCS enable, CAN, charge). Not more than 5 times per cable plug-in.
+            //Over-voltage and the time limit are deliberately not restarted automatically.
             recoverTmr++;
             if (recoverTmr>=50)
             {
@@ -450,44 +506,80 @@ static void ChargerStateMachine()
 
    Param::SetInt(Param::laststop, stopReason);
    Param::SetInt(Param::chgrestart, restartCnt);
+   Param::SetFloat(Param::zerocur, noCurTicks / 10.0f);   //seconds of "should be charging, but current is ~0"
    Param::SetInt(Param::state, state);
 }
 
 
-//Restart the DC-DC converter when the PCS reports it as faulted.
-//Before, once the PCS latched a DC-DC fault (for example after a sudden HV voltage dip on hard acceleration or
-//regen) we kept asking it to run and it stayed off until the car was switched off and on again.
-//Now, in drive mode only: if the PCS reports a DC-DC fault for 1 s in a row, we switch the DC-DC off for 3 s
-//(enable line and CAN request together, like the real car's HV controller does) and then ask for it again.
-//After the restart we wait 10 s before judging it. At most 5 restarts in a row are tried; the count is cleared
-//once the DC-DC has been healthy for 60 s, or when drive mode is left.
-//The 1 s / 3 s / 10 s timings are educated guesses, not measured on a car.
+//Restart the DC-DC converter when it has dropped out or the PCS reports it as faulted.
+//Before, once the PCS latched a DC-DC fault (for example after a sudden HV voltage dip on hard
+//acceleration or regen) we kept asking it to run and it stayed off until the car was switched off
+//and on again. The PCS can also drop out without setting a fault bit, and just sit in Idle or Shutdown.
+//Now, if the DC-DC is enabled and should be running:
+//- a reported fault lasting 1 s, or
+//- the DC-DC not being in "HV active" (state 4) for 2 s, including a missing 0x224 status message,
+//starts the same restart: switch the DC-DC off for 3 s (enable line and CAN request together, like
+//the real car's HV controller does), switch it back on, and wait 10 s before judging it again.
+//After we first ask it to run we also wait 10 s, so start-up and precharge are not mistaken for a drop-out.
+//This runs in drive mode, and also while charging if the DC-DC is part of the "activate" setting.
+//At most 5 restarts in a row are tried (spot value dcdcretry); the count is cleared after 60 s of
+//healthy running, or when we leave drive or charge. The 1 s / 2 s / 3 s / 10 s timings are educated
+//guesses, not measured on a car. They are fixed in the code, not parameters, to keep the param list small.
 static void DcdcRecovery()
 {
    enum { RC_WATCH, RC_OFF, RC_WAIT };
    const uint8_t maxRetries = 5;
+   const uint16_t graceTicks = 100;     //10 s after we first ask the DC-DC to run
+   const uint16_t faultNeed = 10;       //1 s of a reported fault
+   const uint16_t dropoutNeed = 20;     //2 s of "not HV active" with no fault bit
    static uint8_t rc = RC_WATCH;
    static uint16_t timer = 0;
    static uint16_t faultTicks = 0;
    static uint16_t healthyTicks = 0;
+   static uint16_t grace = 0;
    static uint8_t retries = 0;
+   static bool wasWatching = false;
 
-   if (Param::GetInt(Param::state) != DRIVE || !CAN_Enable)
+   uint8_t st = Param::GetInt(Param::state);
+   bool dcdcWanted = (Param::GetInt(Param::activate) & 2) != 0;
+   bool shouldWatch = CAN_Enable && dcdcWanted && (st == DRIVE || st == EVSEACTIVATE);
+
+   if (!shouldWatch)
    {
-      //Not in drive mode: nothing to watch. Start from scratch next time.
+      //Not in drive or charge, or the DC-DC is not part of "activate": nothing to watch.
       rc = RC_WATCH;
       faultTicks = 0;
       healthyTicks = 0;
+      grace = 0;
       retries = 0;
+      wasWatching = false;
       DcdcRestarting = false;
       Param::SetInt(Param::dcdcretry, 0);
       return;
    }
 
+   if (!wasWatching)
+   {
+      //Just started asking the DC-DC to run (entered drive, or started a charge with the DC-DC on).
+      wasWatching = true;
+      grace = graceTicks;
+      rc = RC_WATCH;
+      faultTicks = 0;
+      healthyTicks = 0;
+   }
+
+   if (DcdcRestarting && st == EVSEACTIVATE)
+      DigIo::dcdcena_out.Set();//keep the enable line off while we restart, also in charge mode
+
    switch (rc)
    {
       case RC_WATCH:
-         if (PCSCan::DcdcFault())
+         if (grace > 0)
+         {
+            grace--;
+            faultTicks = 0;
+         }
+         else if (PCSCan::DcdcFault() || !PCSCan::DcdcHvActive())
          {
             healthyTicks = 0;
             if (faultTicks < 1000) faultTicks++;
@@ -498,14 +590,17 @@ static void DcdcRecovery()
             if (healthyTicks < 1000) healthyTicks++;
             if (healthyTicks >= 600) retries = 0;   //60 s of good health: forget earlier restarts
          }
-         if (faultTicks >= 10 && retries < maxRetries)
          {
-            retries++;
-            faultTicks = 0;
-            timer = 30;
-            DcdcRestarting = true;
-            DigIo::dcdcena_out.Set();               //DC-DC off (the CAN request follows this pin automatically)
-            rc = RC_OFF;
+            uint16_t need = PCSCan::DcdcFault() ? faultNeed : dropoutNeed;
+            if (grace == 0 && faultTicks >= need && retries < maxRetries)
+            {
+               retries++;
+               faultTicks = 0;
+               timer = 30;
+               DcdcRestarting = true;
+               DigIo::dcdcena_out.Set();               //DC-DC off (the CAN request follows this pin automatically)
+               rc = RC_OFF;
+            }
          }
          break;
       case RC_OFF:
@@ -520,7 +615,7 @@ static void DcdcRecovery()
       case RC_WAIT:
          if (--timer == 0)
          {
-            rc = RC_WATCH;                          //if it is still faulted we will notice and try again
+            rc = RC_WATCH;                          //if it is still down we will notice and try again
          }
          break;
    }
