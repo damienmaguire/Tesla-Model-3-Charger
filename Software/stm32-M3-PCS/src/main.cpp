@@ -47,12 +47,22 @@ static uint8_t pwrDntmr=10;
 static bool ZeroPower=false;
 static bool DcdcRestarting=false;//true while DcdcRecovery() is holding the DC-DC switched off on purpose
 //Why the charger last went to STOP. Shown in the spot value "laststop".
-enum stopreasons { STOP_NONE, STOP_ENABLE, STOP_UNPLUG, STOP_OVERV, STOP_TIMEOUT, STOP_FAULT, STOP_NOCUR };
+enum stopreasons { STOP_NONE, STOP_ENABLE, STOP_UNPLUG, STOP_OVERV, STOP_TIMEOUT, STOP_FAULT, STOP_NOCUR, STOP_ACLIVE };
 static uint8_t stopReason=STOP_NONE;
 static uint16_t recoverTmr=0;   //counts 100 ms steps while the inputs are good again after a stop
 static uint8_t restartCnt=0;    //how many automatic restarts have been done since the cable was plugged in
 static uint16_t runTicks=0;     //counts 100 ms steps of steady charging
 static uint16_t noCurTicks=0;   //counts 100 ms steps of "should be charging, but current is ~0"
+static uint16_t acWaitTmr=0;    //counts 100 ms steps in STOP while we wait for the AC mains to actually go away
+
+//These two values are unmeasured guesses, not taken from a car or a bench test. They are fixed in the
+//code (not parameters) to keep the param list small.
+//AC_DEAD_VOLTS: below this, we treat the mains as gone.
+//AC_DEAD_WAIT_TICKS: if the mains is still present, or uac is stale, after this many 100 ms steps (10 s)
+//we give up and do not restart automatically (see STOP_ACLIVE).
+static const float AC_DEAD_VOLTS = 50.0f;
+static const uint16_t AC_DEAD_WAIT_TICKS = 100;
+static const uint16_t AC_FRESH_10MS = 100;   //1 s: message 0x264 normally arrives every 100 ms
 
 //A simple "input filter". An input only changes its filtered state after the raw input has disagreed with it
 //for several readings in a row. One noisy reading (a spike on a long wire, a contact bounce) is ignored.
@@ -187,6 +197,27 @@ static void DisableAll()
    DigIo::dcdcena_out.Set();
    DigIo::chena_out.Set();
    CAN_Enable=false;
+}
+
+//Drop to J1772 state B: turn the EVSE pilot off (evseact_out, PB15) and clear "AC present"
+//(acpres_out, PA3). The charging station should then stop delivering mains. This must happen
+//before we take the PCS enable or CAN down, otherwise the PCS can see AC still present (or
+//come back) at the wrong time and raise alert 73 (unexpectedAcInputVoltage).
+//Always set ZeroPower first, so we also stop asking for charge current.
+static void DropToStateB()
+{
+   ZeroPower=true;
+   DigIo::evseact_out.Clear();
+   DigIo::acpres_out.Clear();
+   acWaitTmr=0;   //start the 10 s "wait for AC to go" window from this moment
+}
+
+//True when we have a fresh AC voltage reading from the PCS (message 0x264, less than 1 s old)
+//and it is below 50 V. A stale uac must not be treated as "AC is gone" — it may just be an old
+//value from before we dropped to state B.
+static bool AcConfirmedGone()
+{
+   return PCSCan::UacAge10ms() <= AC_FRESH_10MS && Param::GetFloat(Param::uac) < AC_DEAD_VOLTS;
 }
 
 static bool IsEvseInput()
@@ -356,6 +387,7 @@ static void ChargerStateMachine()
          runTicks=0;
          if (CheckUnplugged()) restartCnt=0;//new cable plugged in later: allow automatic restarts again
          noCurTicks=0;
+         acWaitTmr=0;
          if (CheckStartCondition())
          {
             startTime = rtc_get_counter_val();
@@ -422,85 +454,107 @@ static void ChargerStateMachine()
          {
              //Pack voltage over the limit. This is the normal "battery full" end of a charge, so it stays stopped
              //(it is not restarted automatically) until the cable is pulled or the enable input is cycled.
-             ZeroPower=true;
+             DropToStateB();
              stopReason=STOP_OVERV;
              state = STOP;
          }
          else if (CheckTimeout())
          {
-             ZeroPower=true;
+             DropToStateB();
              stopReason=STOP_TIMEOUT;
              state = STOP;
          }
 
          if (CheckUnplugged())
          {
-            ZeroPower=true;
-            DigIo::acpres_out.Clear();
-            DigIo::evseact_out.Clear();
+            DropToStateB();
             if (state != STOP) stopReason=STOP_UNPLUG;
             state = STOP;
          }
          if (CheckChargerFaults())
          {
-            ZeroPower=true;
-            DigIo::acpres_out.Clear();
+            DropToStateB();
             if (state != STOP) stopReason=STOP_FAULT;
             state = STOP;
          }
          if (!Param::GetBool(Param::enable))
          {
             //The enable input has been low for 0.5 s (it is filtered, see PCSEnable).
+            DropToStateB();
             if (state != STOP) stopReason=STOP_ENABLE;
             state = STOP;
          }
          if (state == EVSEACTIVATE && CheckNoCurrent())
          {
             //Charge has been sitting below the HV cut-off with essentially no current for nocurT seconds.
-            //Ask the PCS to shut down over CAN (both enable pins off, so 0x22A is a shutdown request),
-            //keep CAN running for 3 s so that message actually goes out, then do a complete clean start.
-            ZeroPower=true;
+            //Drop to J1772 state B first, ask the PCS to shut down over CAN (charger and DC-DC pins off,
+            //so 0x22A is a shutdown request), keep CAN running so we can see uac go away, then do a
+            //complete clean start once AC is confirmed gone (at least 3 s, see pwrDntmr).
+            DropToStateB();
             stopReason=STOP_NOCUR;
             pwrDntmr=30;
             DigIo::chena_out.Set();
             DigIo::dcdcena_out.Set();
-            DigIo::acpres_out.Clear();
-            DigIo::evseact_out.Clear();
             state = STOP;
          }
          break;
       case STOP:
+         {
          ZeroPower=true;
          if(pwrDntmr!=0) pwrDntmr--;
-         if(pwrDntmr==0)
+         if(acWaitTmr<65535) acWaitTmr++;
+
+         //Keep the PCS awake and CAN running until we have a fresh uac below 50 V (the mains has
+         //actually gone after we dropped to J1772 state B), and the minimum power-down wait has
+         //finished (1 s, or 3 s for a no-current stop). If AC is still present, or uac is stale,
+         //after 10 s we give up: no automatic restart. This also applies to a manual (non-EVSE)
+         //input: we only auto-restart if AC is confirmed gone.
+         //Once DisableAll() has run, CAN is off and uac will go stale, so we must not re-check
+         //AC or we would wrongly raise STOP_ACLIVE in the middle of a restart wait.
+         if (CAN_Enable)
          {
-         DisableAll();
-         Param::SetInt(Param::opmode, 0);
-         if (CheckUnplugged())
-         {
-            state = OFF;
-         }
-         else if ((stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG || stopReason==STOP_NOCUR) && restartCnt<5 && CheckStartCondition())
-         {
-            //The charge was stopped because the enable input or the plug signal dropped out, or because
-            //current disappeared while we were still below the HV cut-off, and the inputs are good again.
-            //Once everything has been good for 5 s, go back to OFF, which starts a complete clean start-up
-            //(HV on, precharge wait, PCS enable, CAN, charge). Not more than 5 times per cable plug-in.
-            //Over-voltage and the time limit are deliberately not restarted automatically.
-            recoverTmr++;
-            if (recoverTmr>=50)
+            bool minWaitDone = (pwrDntmr==0);
+            bool acGone = AcConfirmedGone();
+            bool acTimeout = (acWaitTmr>=AC_DEAD_WAIT_TICKS) && !acGone;
+            bool restartable = (stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG || stopReason==STOP_NOCUR);
+            if (minWaitDone && (acGone || acTimeout))
             {
-               recoverTmr=0;
-               restartCnt++;
-               state = OFF;
+               if (acTimeout && restartable)
+                  stopReason=STOP_ACLIVE; //AC never went away (or uac went stale); do not restart automatically
+               DisableAll();
+               Param::SetInt(Param::opmode, 0);
             }
          }
-         else
+
+         if (!CAN_Enable)
          {
-            recoverTmr=0;
-         }
+            if (CheckUnplugged())
+            {
+               state = OFF;
+            }
+            else if ((stopReason==STOP_ENABLE || stopReason==STOP_UNPLUG || stopReason==STOP_NOCUR) && restartCnt<5 && CheckStartCondition())
+            {
+               //The charge was stopped because the enable input or the plug signal dropped out, or because
+               //current disappeared while we were still below the HV cut-off, the mains has gone, and the
+               //inputs are good again. Once everything has been good for 5 s, go back to OFF, which starts
+               //a complete clean start-up (HV on, precharge wait, PCS enable, CAN, charge). Not more than
+               //5 times per cable plug-in. Over-voltage, the time limit, and "AC still live" are
+               //deliberately not restarted automatically.
+               recoverTmr++;
+               if (recoverTmr>=50)
+               {
+                  recoverTmr=0;
+                  restartCnt++;
+                  state = OFF;
+               }
+            }
+            else
+            {
+               recoverTmr=0;
+            }
          }
 
+         }
          break;
    }
 

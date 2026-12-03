@@ -49,6 +49,9 @@ public:
     static bool DcdcHvActive();
     //Goes up by one every time a new good HV reading arrives, so callers can tell new readings from old ones.
     static uint16_t HvSeq();
+    //How old the last AC voltage (uac) reading is, in units of 10 ms (stops counting at 60 s).
+    //uac comes from PCS message 0x264, which normally arrives every 100 ms.
+    static uint16_t UacAge10ms();
     //Call every 10 ms to keep the age counters running.
     static void Tick10ms();
 

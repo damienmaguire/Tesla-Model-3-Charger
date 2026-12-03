@@ -36,6 +36,7 @@ static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading
 static uint16_t dcdcAge10ms = AGE_NEVER;     //time since the last 0x224 message
 static bool     dcdcFaultNow = false;        //true while the PCS says its DC-DC is faulted
 static uint8_t  dcdcStateNow = 0;            //last DCDCState from 0x224 (4 = HV active)
+static uint16_t acAge10ms = AGE_NEVER;       //time since the last 0x264 message (AC line voltage, uac)
 float LVVolts=0;
 float DCDCPwr=0;
 int16_t TempLocal=0;
@@ -133,6 +134,7 @@ void PCSCan::handle264(uint32_t data[2])  //PCS Chg Line Status
   Param::SetFloat(Param::uac, ACVolts);
   Param::SetFloat(Param::iac, ACAmps);
   Param::SetFloat(Param::ChgACLim, ACLim);
+  acAge10ms = 0;
 
 }
 
@@ -328,6 +330,7 @@ void PCSCan::Tick10ms()
     if (hvMux4Age10ms < AGE_NEVER) hvMux4Age10ms++;
     if (lvAge10ms < AGE_NEVER) lvAge10ms++;
     if (dcdcAge10ms < AGE_NEVER) dcdcAge10ms++;
+    if (acAge10ms < AGE_NEVER) acAge10ms++;
 }
 
 uint16_t PCSCan::HvAge10ms()
@@ -351,6 +354,11 @@ bool PCSCan::DcdcHvActive()
 uint16_t PCSCan::HvSeq()
 {
     return hvSeq;
+}
+
+uint16_t PCSCan::UacAge10ms()
+{
+    return acAge10ms;
 }
 
 void PCSCan::Msg13D()//Required by post 2020 firmwares. Mirrors some content in 0x23D.
