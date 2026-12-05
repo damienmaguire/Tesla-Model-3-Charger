@@ -2,6 +2,8 @@
 
 02/09/22: V1 of new firmware for STM32 based Tesla Model 3 PCS Controller.
 
+V1.02: release of the `dev/pcs-fault-fixes` work described below (version string 1.02.R).
+
 28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. Nothing here has been run on a PCS or a car yet.
 
 The later commits on this branch also restart the DC-DC if it drops out without a fault bit (including while charging), and restart a charge that is still below the HV cut-off but has delivered no current for `nocurT` seconds (default 30).
