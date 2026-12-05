@@ -38,3 +38,5 @@ Uploaded a redacted version of my very hacky test code used on prototype Arduino
 22/09/22 : New firmware in action : https://vimeo.com/745900410
 
 28/09/24 : Update on the PCS project : https://vimeo.com/1013243625
+
+05/12/26 : STM32 firmware V1.02 released. Fixes for the DC-DC dropping out on acceleration and regen, and for charging stopping after a few hundred Wh. Adds automatic DC-DC and charge restarts, plus several CAN message fixes. Tested in my car. See Software/stm32-M3-PCS/README.md for details.

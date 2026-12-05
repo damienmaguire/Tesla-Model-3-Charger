@@ -4,7 +4,7 @@
 
 V1.02: release of the `dev/pcs-fault-fixes` work described below (version string 1.02.R).
 
-28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. Nothing here has been run on a PCS or a car yet.
+28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. These fixes have been tested in Damien's car (December 2026). The fixed timings and limits in the code (DC-DC restart timings, the 50 V / 10 s AC-gone check, the 5 V no-current margin) are still estimates, not measured values.
 
 The later commits on this branch also restart the DC-DC if it drops out without a fault bit (including while charging), and restart a charge that is still below the HV cut-off but has delivered no current for `nocurT` seconds (default 30).
 
@@ -93,7 +93,7 @@ save
 
 # Things to check on first test
 
-Nothing in this branch has been run on a PCS or a car. Please check:
+These fixes have been tested in Damien's car (December 2026), but the fixed timings and limits are still estimates. On a new install, please check:
 
 - `hvage` stays under about 2.5 s while driving. If you have mapped `udcext`, confirm that the HV sent in 0x22A now follows your inverter or BMS, not the slower PCS reading.
 - The DC-DC restart: the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 2 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull, and also while charging if the DC-DC is enabled. A silent drop-out (state not 4, no fault bit) should now restart after 2 seconds, once the 10 second start-up grace has passed.
