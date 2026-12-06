@@ -49,7 +49,7 @@ static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading
 //--- DC-DC status (message 0x224) bookkeeping ---
 static uint16_t dcdcAge10ms = AGE_NEVER;     //time since the last 0x224 message
 static bool     dcdcFaultNow = false;        //true while the PCS says its DC-DC is faulted
-static uint8_t  dcdcStateNow = 0;            //last DCDCState from 0x224 (4 = HV active)
+static uint8_t  dcdcStateNow = 0;            //last DCDCState (bits 6-9) from 0x224 (4 = HV active in the public CAN database)
 static uint16_t acAge10ms = AGE_NEVER;       //time since the last 0x264 message (AC line voltage, uac)
 float LVVolts=0;
 float DCDCPwr=0;
@@ -110,22 +110,52 @@ void PCSCan::handle204(uint32_t data[2])  //PCS Chg status.
     Param::SetInt(Param::GridCFG, PCSGrid);
 }
 
-void PCSCan::handle224(uint32_t data[2])  //DCDC Info
+void PCSCan::handle224(uint32_t data[2])  //DC-DC status, sent by the PCS every 100 ms
 
+//How message 0x224 is laid out (bit 0 = lowest bit of byte 0, the frame is little endian):
+//  bits 0-1    status field A  0=off, 1=active, 2=failed (gave up after too many retries)   -> spot value DCDCStA
+//  bits 2-3    status field B  same meaning                                                 -> DCDCStB
+//  bits 4-5    status field C  same meaning                                                 -> DCDCStC
+//  bits 6-9    coarse state from the public Tesla CAN database (0=Idle, 1=12vChg ... 6=Error) -> DCDCState
+//  bits 10-14  the DC-DC converter's own state machine step, 0 to 17                       -> DCDCSub
+//  bit  15     the PCS's own "DC-DC faulted" summary flag                                  -> DCDCFault
+//  bits 16-27  DC-DC output current, 0.1 A steps                                           -> idcdc
+//  bits 29-40  a current LIMIT, 0.1 A steps (about 220 A while running)                    -> idcdclim
+//Where this comes from:
+//  - Bits 0-5, 10-14, 15 and 29-40 come from Ian's static reverse engineering of the gen1 PCS firmware images
+//    (December 2026). That means reading the firmware code, not watching a running unit. The bit positions are
+//    certain for those images; the MEANING of the three status fields and of the 29-40 value is his best reading.
+//  - On Ian's images bits 6-9 and 16-27 are never filled in (always 0). But the older PCS logs in CAN_Logs/2019M3RHD
+//    and CAN_Logs/2022 DO fill them in: bits 6-9 read 1 while the DC-DC is running and 6 after a fault, and bits 16-27
+//    move between about 4.5 A and 17.1 A while bits 29-40 sit at 220.0. So both are decoded: on a newer PCS the old
+//    fields simply read 0, on an older PCS they still work as before. This keeps the widest compatibility.
+//Example from Damien's idle unit (CAN_Logs/pcs_msgs_only.csv): 00 04 00 00 00 00 10 08 = DCDCSub 1 (idle), all else 0.
+//Example from a running 2020 unit (CAN_Logs/2022): 44 08 37 00 13 01 10 08 = DCDCSub 2, field B active,
+//  DCDCState 1, idcdc 5.5 A, idcdclim 220.0 A.
+//This function only READS the message. Nothing that the controller transmits is changed by these new values.
 {
     uint8_t* bytes = (uint8_t*)data;
-    uint16_t word = bytes[1]<<8 | bytes[0];
+    uint16_t word = bytes[1]<<8 | bytes[0];   //first 16 bits: status fields, states and fault flag
 
-    DCDCAmps = (((bytes[3]<<8 | bytes[2])&0xFFF)*0.1f);//dcdc actual current. 12 bit unsigned int in bits 16-27. scale 0.1.
+    DCDCAmps = (((bytes[3]<<8 | bytes[2])&0xFFF)*0.1f);//bits 16-27: DC-DC output current, 12 bit unsigned, 0.1 A steps (older PCS only)
     Param::SetFloat(Param::idcdc, DCDCAmps);
     DCDCPwr=DCDCAmps*LVVolts;
     Param::SetFloat(Param::powerdcdc, DCDCPwr);
 
-    //DC-DC state and fault information, so we can see (and react to) the PCS switching its DC-DC off.
-    //The bit positions and the meaning of the numbers come from the public Tesla Model 3 CAN database.
-    uint8_t dcdcState = (word>>6) & 0x0F;      //bits 6-9: 0=Idle, 1=12V charge, 2=Precharge start, 3=Precharge, 4=HV active, 5=Shutdown, 6=Error
-    uint8_t dcdcSub   = (word>>10) & 0x1F;     //bits 10-14: detailed sub state, 12, 13, 14 and 16 are the various "faulted" sub states
-    bool    dcdcFltBit = (word>>15) & 1;       //bit 15: the PCS's own "DC-DC faulted" flag
+    //bits 29-40: 12 bit unsigned, 0.1 A steps. Starts at bit 5 of byte 3 and runs to bit 0 of byte 5.
+    uint32_t limRaw = ((uint32_t)bytes[3] >> 5) | ((uint32_t)bytes[4] << 3) | ((uint32_t)bytes[5] << 11);
+    Param::SetFloat(Param::idcdclim, (limRaw & 0xFFF) * 0.1f);
+
+    //The three 2 bit status fields (0=off, 1=active, 2=failed). Display only.
+    Param::SetInt(Param::DCDCStA, word & 0x3);
+    Param::SetInt(Param::DCDCStB, (word>>2) & 0x3);
+    Param::SetInt(Param::DCDCStC, (word>>4) & 0x3);
+
+    uint8_t dcdcState = (word>>6) & 0x0F;      //bits 6-9: coarse state (public CAN database). Older PCS only, reads 0 on newer firmware
+    uint8_t dcdcSub   = (word>>10) & 0x1F;     //bits 10-14: the converter's real state machine step (see DSUBS in param_prj.h)
+    bool    dcdcFltBit = (word>>15) & 1;       //bit 15: the PCS's own "DC-DC faulted" summary flag
+    //The DC-DC restart logic in main.cpp uses the two values below. They are worked out EXACTLY as in V1.02, on purpose,
+    //so that this decode fix cannot change when the controller switches the DC-DC off and on again.
     dcdcFaultNow = dcdcFltBit || dcdcState == 6 || dcdcSub == 12 || dcdcSub == 13 || dcdcSub == 14 || dcdcSub == 16;
     dcdcStateNow = dcdcState;
     dcdcAge10ms = 0;

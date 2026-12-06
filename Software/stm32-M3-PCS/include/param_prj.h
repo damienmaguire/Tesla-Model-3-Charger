@@ -39,7 +39,7 @@
  */
 
 //Define a version string of your firmware here
-#define VER 1.03.D1
+#define VER 1.03.D2
 
 /* Entries must be ordered as follows:
    1. Saveable parameters (id != 0)
@@ -47,7 +47,7 @@
    3. Display values
  */
 //Next param id (increase when adding new parameter!): 25
-//Next value Id: 2061
+//Next value Id: 2065
 /*              category     name         unit       min     max     default id */
 #define PARAM_LIST \
     PARAM_ENTRY(CAT_CHARGER, pacspnt,     "kW",      0,      11,     11,     2  ) \
@@ -116,6 +116,10 @@
     VALUE_ENTRY(chgrestart,  "dig",   2058 ) \
     VALUE_ENTRY(zerocur,     "s",     2059 ) \
     VALUE_ENTRY(dlc2b2,      "dig",   2060 ) \
+    VALUE_ENTRY(DCDCStA,     DCDCST,  2061 ) \
+    VALUE_ENTRY(DCDCStB,     DCDCST,  2062 ) \
+    VALUE_ENTRY(DCDCStC,     DCDCST,  2063 ) \
+    VALUE_ENTRY(idcdclim,    "A",     2064 ) \
 
 
 
@@ -124,8 +128,15 @@
 #define CHARGERS     "1=Charger1, 2=Charger2, 4=Charger3"
 #define C_STAT       "0=Init, 1=Idle, 2=Startup, 3=WaitAC, 4=Qualify, 5=Config, 6=Enable, 7=Shutdown, 8=Faulted, 9=CLRFaults"
 #define OFFON        "0=Off, 1=On"
+//DSTATES: coarse DC-DC state from 0x224 bits 6-9 (public Tesla CAN database). Older PCS firmware fills it in; on the newer
+//firmware images Ian decoded these bits are never set, so it reads 0 there. Use DCDCSub for the real state machine step.
 #define DSTATES      "0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error"
-#define DSUBS        "0=PwrUp, 1=Standby, 2=12vSupport, 3=DisHVBus, 4=PchgFastDis, 5=PchgSlowDis, 6=PchgDwellChg, 7=PchgDwellWait, 8=PchgDIRecov, 9=PchgActive, 10=PchgFltFastDis, 11=Shutdown, 12=12vSupFault, 13=DisHVFault, 14=PchgFault, 15=ClrFaults, 16=Faulted"
+//DSUBS: the DC-DC converter's state machine step from 0x224 bits 10-14. The step numbers and the way the machine moves
+//between them come from Ian's static reverse engineering of the PCS firmware (December 2026); the short names are best guesses.
+//Step 2 with DCDCStB=1 is what a running DC-DC shows in the older PCS logs. 13 to 17 are the fault steps.
+#define DSUBS        "0=Init, 1=Idle, 2=12vSupport, 3=Mode3A, 4=Mode3B, 5=Mode2Ramp1, 6=Mode2Ramp2, 7=OutputOn1, 8=OutputOn2, 9=OutputRun, 10=OutputSteady, 11=Retry, 12=ModeChgReset, 13=Fault12v, 14=FaultMode3, 15=FaultOutput, 16=FaultHold, 17=FaultLatched"
+//DCDCST: the three 2 bit DC-DC status fields in 0x224 bits 0-5 (meaning from static reverse engineering, best guess)
+#define DCDCST       "0=Off, 1=Active, 2=Failed"
 #define CHFLAGS      "0=None, 1=Enabled, 2=Fault, 4=CheckAlive"
 #define TYPES        "0=48A_1P, 1=32A_1P, 2=16A_3P"
 #define GCFG         "0=None, 1=1P, 2=3P, 3=3PD"

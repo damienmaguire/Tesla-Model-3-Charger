@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <string>
 #include "PCSCan.h"
 
@@ -78,6 +79,33 @@ static void pcsModel(PcsModel& m)
     if (due) { m.lastAlert = g_ms; alert(0x2B2, g_last2B2dlc < m.E ? 1 : 2); }
 }
 
+// ---- 0x224 (DC-DC status) frames taken from real logs in CAN_Logs/ ----------------------------------------------
+// Used two ways: (1) fed in every 100 ms during the TX scenarios when PCS_FEED224=1, to prove the 0x224 decode cannot
+// change anything we transmit; (2) the "dcdc224" scenario prints what the firmware decodes from each one.
+struct Frame224 { const char* src; uint8_t b[8]; int A, B, C, st, sub, flt; double amps, lim; };
+static const Frame224 g224[] = {
+    // source                                         payload                                   A  B  C  st sub flt  idcdc  idcdclim  (expected)
+    {"Damien idle unit pcs_msgs_only.csv, 1st frame", {0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  0, 0,  0.0,   0.0},
+    {"Damien idle unit pcs_msgs_only.csv, 182 of 183",{0x00,0x04,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  1, 0,  0.0,   0.0},
+    {"2019M3RHD 3phase_charging.csv, running",        {0x44,0x08,0x00,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  0.0, 220.0},
+    {"2022 2020_pcs_failV4.csv, running 5.5 A",       {0x44,0x08,0x37,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  5.5, 220.0},
+    {"2022 2020_pcs_failV4.csv, running 17.1 A",      {0x44,0x08,0xAB,0x00,0x13,0x11,0x10,0x08}, 0, 1, 0, 1,  2, 0, 17.1, 220.0},
+    {"2022 2020_pcs_failV4.csv, fault step 13",       {0x84,0x35,0x00,0x00,0x00,0x10,0x10,0x08}, 0, 1, 0, 6, 13, 0,  0.0,   0.0},
+    // synthetic frames built from Ian's layout (not seen in a log): fault bit, all three fields failed, top state, max limit
+    {"synthetic: step 17, bit 15, fields 2/2/2",       {0x2A,0xC4,0x00,0x00,0x00,0x00,0x00,0x00}, 2, 2, 2, 0, 17, 1,  0.0,   0.0},
+    {"synthetic: limit field all ones (409.5 A)",      {0x00,0x00,0x00,0xE0,0xFF,0x01,0x00,0x00}, 0, 0, 0, 0,  0, 0,  0.0, 409.5},
+    {"synthetic: current field all ones, no spill",    {0x00,0x00,0xFF,0x0F,0x00,0x00,0x00,0x00}, 0, 0, 0, 0,  0, 0, 409.5,  0.0},
+};
+static const int N224 = sizeof(g224) / sizeof(g224[0]);
+static bool g_feed224 = false;
+static int g_224idx = 0;
+static void feed224()
+{
+    uint32_t d[2]; memcpy(d, g224[g_224idx].b, 8);
+    PCSCan::handle224(d);
+    g_224idx = (g_224idx + 1) % N224;
+}
+
 static void setPins(bool chg, bool dcdc) { DigIo::chena_out.level = !chg; DigIo::dcdcena_out.level = !dcdc; }
 
 // ---- scenarios -------------------------------------------------------------------------------------------
@@ -96,6 +124,7 @@ static void runModel(int E, int lat, int rep, int secs, bool otherAlerts)
         if (t == 2400) { setPins(true, true); }
         if (t == 2700) { Param::SetFloat(Param::udcdc, 13.5f); Param::SetInt(Param::iaclim, 16); }
         if (otherAlerts && t % 97 == 50) { alert(0x3B2, 2); alert(0x333, 1); alert(0x20A, 1); alert(0x2B2, 1, 0x05); alert(0x2B2, 2, 0x21); }
+        if (g_feed224 && t % 10 == 5) feed224();
         step10();
         pcsModel(m);
     }
@@ -106,6 +135,7 @@ int main(int argc, char** argv)
     std::string sc = argc > 1 ? argv[1] : "";
     g_out = argc > 2 ? fopen(argv[2], "w") : stdout;
     Param::LoadDefaults();
+    g_feed224 = getenv("PCS_FEED224") && atoi(getenv("PCS_FEED224")) == 1;
     // a few RX frames first so the HV value path is the same too (page 4 HV reading ~371 V)
     { uint8_t b[8] = {0x04,0,0,0,0,0, 0xD0, 0x13}; uint32_t d[2]; memcpy(d,b,8); PCSCan::handle2C4(d); }
 
@@ -173,6 +203,34 @@ int main(int argc, char** argv)
             fprintf(g_out, "%7.1f  %9.3f  %9.3f  %9.3f  %12.3f  %11.3f\n", tests[i], Param::GetFloat(Param::ChgATemp), Param::GetFloat(Param::ChgBTemp),
                     Param::GetFloat(Param::ChgCTemp), Param::GetFloat(Param::DCDCTemp), Param::GetFloat(Param::PCSAmbTemp));
         }
+    }
+    else if (sc == "dcdc224")   // feed each 0x224 frame, print what the firmware decodes
+    {
+        // Columns common to V1.02 and the branch come first, so the two outputs can be compared column by column.
+        // DcdcFault/HvActive are what the DC-DC restart logic in main.cpp sees: they must match V1.02 exactly.
+        int bad = 0;
+        for (int i = 0; i < N224; i++)
+        {
+            const Frame224& f = g224[i];
+            uint32_t d[2]; memcpy(d, f.b, 8);
+            PCSCan::handle224(d);
+            fprintf(g_out, "%-48s st=%d sub=%2d flt=%d idcdc=%6.2f DcdcFault=%d HvActive=%d", f.src, Param::GetInt(Param::DCDCState),
+                    Param::GetInt(Param::DCDCSub), Param::GetInt(Param::DCDCFault), Param::GetFloat(Param::idcdc),
+                    PCSCan::DcdcFault(), PCSCan::DcdcHvActive());
+#ifdef BRANCH
+            int A = Param::GetInt(Param::DCDCStA), B = Param::GetInt(Param::DCDCStB), C = Param::GetInt(Param::DCDCStC);
+            double lim = Param::GetFloat(Param::idcdclim);
+            bool ok = A == f.A && B == f.B && C == f.C && Param::GetInt(Param::DCDCState) == f.st && Param::GetInt(Param::DCDCSub) == f.sub
+                   && Param::GetInt(Param::DCDCFault) == f.flt && fabs(Param::GetFloat(Param::idcdc) - f.amps) < 0.05 && fabs(lim - f.lim) < 0.05;
+            if (!ok) bad++;
+            fprintf(g_out, " | A=%d B=%d C=%d idcdclim=%6.2f  %s", A, B, C, lim, ok ? "PASS" : "FAIL");
+#endif
+            fprintf(g_out, "\n");
+        }
+#ifdef BRANCH
+        fprintf(g_out, "# %d of %d frames decoded as expected\n", N224 - bad, N224);
+        if (bad) return 1;
+#endif
     }
     else { fprintf(stderr, "unknown scenario\n"); return 2; }
     return 0;

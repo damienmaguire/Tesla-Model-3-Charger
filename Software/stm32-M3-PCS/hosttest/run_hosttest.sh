@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host (PC) test for the 0x2B2/0x333/0x3B2 length negotiation and the temperature decode.
+# Host (PC) test for the 0x2B2/0x333/0x3B2 length negotiation, the temperature decode and the 0x224 DC-DC status decode.
 # It compiles the REAL src/PCSCan.cpp (and the real libopeninv params.cpp) twice - once from a reference
 # commit (default: the V1.02 tag) and once from this working tree - against small stand-ins for the CAN driver
 # and the two enable pins, then replays the same scripted situations through both and compares every CAN frame
@@ -34,6 +34,21 @@ for s in none5 want3 want3once want3dups want3other none5other three_to_five wan
   if cmp -s "$W/out/m_$s.txt" "$W/out/b_$s.txt"; then r=IDENTICAL; else r=DIFFERENT; fi
   printf "%-14s %s  (%s frames)\n" $s $r "$(grep -vc '^#' "$W/out/b_$s.txt")"
 done
+
+echo; echo "=== OLD-UNIT scenarios again, with real 0x224 DC-DC status frames arriving every 100 ms (must still be identical) ==="
+for s in none5 want3 want3once want3dups want3other none5other three_to_five want4; do
+  PCS_FEED224=1 "$W/h_master" $s "$W/out/m224_$s.txt"; PCS_FEED224=1 "$W/h_branch" $s "$W/out/b224_$s.txt"
+  if cmp -s "$W/out/m224_$s.txt" "$W/out/b224_$s.txt"; then r=IDENTICAL; else r=DIFFERENT; fi
+  printf "%-14s %s  (%s frames)\n" $s $r "$(grep -vc '^#' "$W/out/b224_$s.txt")"
+done
+
+echo; echo "=== 0x224 DC-DC status decode (frames from CAN_Logs/ plus synthetic edge cases) ==="
+"$W/h_master" dcdc224 "$W/out/m_224.txt"; "$W/h_branch" dcdc224 "$W/out/b_224.txt" || echo "BRANCH 0x224 DECODE FAILED"
+echo "-- branch --"; cat "$W/out/b_224.txt"
+# the part before '|' is what V1.02 also decodes, including what the DC-DC restart logic sees: it must not change
+if diff <(grep -v '^#' "$W/out/m_224.txt") <(grep -v '^#' "$W/out/b_224.txt" | sed 's/ | .*//') > /dev/null; then
+  echo "V1.02 columns (DCDCState, DCDCSub, DCDCFault, idcdc, DcdcFault(), DcdcHvActive()): IDENTICAL to $REF"
+else echo "V1.02 columns: DIFFERENT from $REF"; fi
 
 echo; echo "=== NEWER-UNIT scenarios: 0x2B2 length over time, branch vs $REF ==="
 for s in want7 want7once want7dups want7other want7_stale want7_then5 want6 want8; do
