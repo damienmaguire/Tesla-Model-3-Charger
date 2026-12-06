@@ -11,7 +11,7 @@ static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError);
 bool mux3b2=true;
 bool mux545=true;
 //--- Length (DLC) of message 0x2B2: we ask the PCS which length it wants, using its own alert 0x1E ---
-//Older PCS firmware wants 3 bytes, the middle generation wants 5, and the newer firmware that Ian decoded wants 7.
+//Very old PCS firmware wants 3 bytes, the 2019 family (Damien's units) wants 5, and the 2026 firmware Ian decoded wants 7.
 //We start at 5 (as V1.02 did) and move one step at a time, only when the PCS complains about the length:
 //    Short2B2 = true                    -> send 3 bytes (old layout)
 //    Short2B2 = false, Long2B2 = false  -> send 5 bytes (old layout, the start-up default, same as V1.02)
@@ -49,7 +49,7 @@ static uint16_t lvAge10ms = AGE_NEVER;       //age of the last good 12 V reading
 //--- DC-DC status (message 0x224) bookkeeping ---
 static uint16_t dcdcAge10ms = AGE_NEVER;     //time since the last 0x224 message
 static bool     dcdcFaultNow = false;        //true while the PCS says its DC-DC is faulted
-static uint8_t  dcdcStateNow = 0;            //last DCDCState (bits 6-9) from 0x224 (4 = HV active in the public CAN database)
+static bool     dcdcRunningNow = false;      //true while the last 0x224 message says the DC-DC is running (see handle224)
 static uint16_t acAge10ms = AGE_NEVER;       //time since the last 0x264 message (AC line voltage, uac)
 float LVVolts=0;
 float DCDCPwr=0;
@@ -86,10 +86,10 @@ static uint8_t pcs_alert_matrix[10]= {0,0,0,0,0,0,0,0,0,0};
 ///////PCS CAN Messages To Receive
 ///////////////////////////////////////////////////////////////////////////
 
-void PCSCan::handle204(uint32_t data[2])  //PCS Chg status.
+void PCSCan::handle204(uint32_t data[2])  //PCS charge status, sent every 100 ms by every PCS firmware decoded so far (2019 and 2026).
                                           //Power,Amps,PCS config,grid stat
 {
-    uint8_t* bytes = (uint8_t*)data;      //byte 0 bits 4,5 = Chg state. 0=standby, 1=blocked, 2=enabled,3=faulted.
+    uint8_t* bytes = (uint8_t*)data;      //byte 0 bits 4,5 = charge enable state. 0=standby, 1=blocked, 2=enabled, 3=faulted.
                                           //byte 0 bits 6,7 = grid config. 0=none, 1=single phase, 2=three phase, 3=three phase delta
 
 
@@ -100,10 +100,15 @@ void PCSCan::handle204(uint32_t data[2])  //PCS Chg status.
     if(PCS_HW==2)Param::SetInt(Param::hwaclim,16);
 
     PCS_CHG_STAT=(bytes[0])&0x0f;          //byte 0 bits 0-3 = charger main state. 0=init, 1=idle, 2=startup, 3=wait for line voltage
-                                          //4=qualify line config, 5=enable, 7=shutdown, 8=faulted, 9=clear faults
+                                          //4=qualify line config, 5=config, 6=enable (charging), 7=shutdown, 8=faulted, 9=clear faults
+                                          //(the logs in CAN_Logs/ go 1, 2, 3, 4, 5, 6 when a charge starts)
     Param::SetInt(Param::CHG_STAT, PCS_CHG_STAT);
 
-    ChgPavail=bytes[3]*0.1f;                      //byte 2 = available charger power x 0.1 in kw.
+    //byte 0 bits 4,5 = charge enable state. Display only: nothing in the controller acts on it.
+    //In the logs it reads 2 (enabled) all the time the main state is 6, and 3 (faulted) with main state 8.
+    Param::SetInt(Param::ChgEnStat, (bytes[0]>>4) & 0x03);
+
+    ChgPavail=bytes[3]*0.1f;                      //byte 3 = available charger power x 0.1 in kw.
     Param::SetFloat(Param::CHGPAvail, ChgPavail);
 
     PCSGrid=(bytes[0]>>6)&0x3;                   //byte 0 bits 6,7 = grid config. 0=none, 1=single phase, 2=three phase, 3=three phase delta
@@ -132,7 +137,7 @@ void PCSCan::handle224(uint32_t data[2])  //DC-DC status, sent by the PCS every 
 //Example from Damien's idle unit (CAN_Logs/pcs_msgs_only.csv): 00 04 00 00 00 00 10 08 = DCDCSub 1 (idle), all else 0.
 //Example from a running 2020 unit (CAN_Logs/2022): 44 08 37 00 13 01 10 08 = DCDCSub 2, field B active,
 //  DCDCState 1, idcdc 5.5 A, idcdclim 220.0 A.
-//This function only READS the message. Nothing that the controller transmits is changed by these new values.
+//This function only READS the message. The values below feed the DC-DC restart logic in main.cpp (DcdcFault/DcdcRunning).
 {
     uint8_t* bytes = (uint8_t*)data;
     uint16_t word = bytes[1]<<8 | bytes[0];   //first 16 bits: status fields, states and fault flag
@@ -154,10 +159,23 @@ void PCSCan::handle224(uint32_t data[2])  //DC-DC status, sent by the PCS every 
     uint8_t dcdcState = (word>>6) & 0x0F;      //bits 6-9: coarse state (public CAN database). Older PCS only, reads 0 on newer firmware
     uint8_t dcdcSub   = (word>>10) & 0x1F;     //bits 10-14: the converter's real state machine step (see DSUBS in param_prj.h)
     bool    dcdcFltBit = (word>>15) & 1;       //bit 15: the PCS's own "DC-DC faulted" summary flag
-    //The DC-DC restart logic in main.cpp uses the two values below. They are worked out EXACTLY as in V1.02, on purpose,
-    //so that this decode fix cannot change when the controller switches the DC-DC off and on again.
-    dcdcFaultNow = dcdcFltBit || dcdcState == 6 || dcdcSub == 12 || dcdcSub == 13 || dcdcSub == 14 || dcdcSub == 16;
-    dcdcStateNow = dcdcState;
+    //--- What the DC-DC restart logic in main.cpp sees (version 1.03.D3) ---
+    //V1.02 only counted the DC-DC as running in DCDCState 4 ("HV active"). No log we have ever shows 4: a running DC-DC
+    //shows DCDCState 1 and step 2 on older PCS firmware, and DCDCState is always 0 on newer firmware. So V1.02 could
+    //switch a healthy DC-DC off and on up to 5 times. It is now judged on the state machine step (bits 10-14) instead.
+    //  FAULT (restart after 1 s): bit 15 set, or any status field = 2 (the PCS gave up), or step 16 or 17
+    //                             (fault hold / fault latched in Ian's decode).
+    //  RUNNING (leave it alone):   steps 2 to 10 with no fault. Step 2 with status field B = 1 is what every running
+    //                             DC-DC in the logs shows. Steps 3 to 10 are the other "output active" steps in Ian's
+    //                             decode; they are not in any log, so we leave them alone rather than risk switching off
+    //                             a working converter. DCDCState 1 or 4 (public CAN database) also counts as running.
+    //  NOT RUNNING (restart after 2 s): everything else, for example step 1 (idle), 12 (mode change, passes back to idle),
+    //                             or 13 to 15. Note: the older PCS logs show step 13 (with DCDCState 6 "Error") for exactly
+    //                             1 s every time the DC-DC starts up, just before step 2. So 13 is NOT treated as a fault
+    //                             (1 s would be too tight); if it lasts 2 s it is still restarted.
+    uint8_t stA = word & 0x3, stB = (word>>2) & 0x3, stC = (word>>4) & 0x3;
+    dcdcFaultNow = dcdcFltBit || stA == 2 || stB == 2 || stC == 2 || dcdcSub == 16 || dcdcSub == 17;
+    dcdcRunningNow = !dcdcFaultNow && ((dcdcSub >= 2 && dcdcSub <= 10) || dcdcState == 1 || dcdcState == 4);
     dcdcAge10ms = 0;
     Param::SetInt(Param::DCDCState, dcdcState);
     Param::SetInt(Param::DCDCSub, dcdcSub);
@@ -389,11 +407,11 @@ bool PCSCan::DcdcFault()
     return dcdcFaultNow && dcdcAge10ms < 100;
 }
 
-//True when the last 0x224 message is less than 1 s old and the DC-DC is in "HV active" (state 4).
+//True when the last 0x224 message is less than 1 s old and says the DC-DC is running (see handle224 for which states count).
 //Any other state, or a missing 0x224, means the converter is not actually supporting the 12 V system.
-bool PCSCan::DcdcHvActive()
+bool PCSCan::DcdcRunning()
 {
-    return dcdcAge10ms < 100 && dcdcStateNow == 4;
+    return dcdcAge10ms < 100 && dcdcRunningNow;
 }
 
 uint16_t PCSCan::HvSeq()
@@ -549,7 +567,7 @@ void PCSCan::Msg2B2(uint16_t Charger_Power)
 {
    //Charge Power Request
    PCS_Power_Req=Charger_Power;//Param::GetFloat(Param::pacspnt)*1000.0f;
-   uint8_t bytes[8];//Older firmware sends this as dlc=3, newer sends as dlc=5. The newest firmware wants dlc=7.
+   uint8_t bytes[8];//Very old firmware wants dlc=3, the 2019 family (Damien's units) wants dlc=5, the 2026 firmware wants dlc=7.
                     //A missmatch here will trigger a can rationality error, which is how we find out (see ProcessCANRat).
    if(Long2B2)
    {
@@ -575,7 +593,8 @@ void PCSCan::Msg2B2(uint16_t Charger_Power)
    }
    bytes[0]=PCS_Power_Req & 0xFF;//KW scale 0.001 16 bit unsigned in bytes 0 and 1. e.g. 0x0578 = 1400 dec = 1400Watts=1.4kW.
    bytes[1]=PCS_Power_Req >> 8;
-   //Byte 2 is the charge enable flag (0x02 = charger enabled), as in the original Arduino sketch.
+   //Byte 2 is the charge enable flag (0x02 = charger enabled), as in the original Arduino sketch. (Ian's decode of the 2019
+   //firmware reads bit 0 of byte 2, not bit 1, and a logged PCS charged with byte 2 = 0, so this byte may be ignored.)
    //The old code wrote the 0x02 into byte 0 instead (which overwrote the low byte of the power request, so the
    //request only changed in steps of 256 W) and left byte 2 unset when charging.
    if(DigIo::chena_out.Get()) bytes[2]=0x00;//Set charger disabled.
@@ -748,7 +767,10 @@ static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError)
         switch (AlertCANId)
     {
     case 0x2B2:
-    //AlertRxError 2 = the PCS says our 0x2B2 is too long, 1 = too short.
+    //AlertRxError 2 = the PCS says our 0x2B2 is too long, 1 = too short. Confirmed in both the 2019 and 2026 PCS firmware
+    //(Ian's decode). The V1.02 comments had these two the wrong way round, but its actions were already right.
+    //A 2019 family PCS (Damien's units) wants 5 bytes: it rejects a shorter frame with one "too short" alert, and still
+    //uses a longer frame but raises one "too long" alert. So it stays at 5 here and never asks for 7.
     if(AlertRxError==0x2)
     {
         if(Long2B2)                        //7 bytes was too long for this PCS: go back to the 5 byte V1.02 behaviour
@@ -772,7 +794,7 @@ static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError)
         }
         else if(!Long2B2 && !Rejected7 && dlcAge10ms>=DLC_SETTLE_10MS)
         {
-            Long2B2=true;                  //Already at 5 and still "too short": this is a newer PCS, move to 7.
+            Long2B2=true;                  //Already at 5 and still "too short": this is a 2026 family PCS, move to 7.
             dlcAge10ms=0;                  //If it still says "too short" at 7 we simply stay at 7 (we never go beyond it).
         }
     }

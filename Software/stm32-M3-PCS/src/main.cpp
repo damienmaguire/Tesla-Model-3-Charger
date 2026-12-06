@@ -571,7 +571,8 @@ static void ChargerStateMachine()
 //and on again. The PCS can also drop out without setting a fault bit, and just sit in Idle or Shutdown.
 //Now, if the DC-DC is enabled and should be running:
 //- a reported fault lasting 1 s, or
-//- the DC-DC not being in "HV active" (state 4) for 2 s, including a missing 0x224 status message,
+//- the DC-DC not running for 2 s, including a missing 0x224 status message,
+//  (which states count as "fault" and "running" is explained in handle224 in PCSCan.cpp),
 //starts the same restart: switch the DC-DC off for 3 s (enable line and CAN request together, like
 //the real car's HV controller does), switch it back on, and wait 10 s before judging it again.
 //After we first ask it to run we also wait 10 s, so start-up and precharge are not mistaken for a drop-out.
@@ -585,7 +586,7 @@ static void DcdcRecovery()
    const uint8_t maxRetries = 5;
    const uint16_t graceTicks = 100;     //10 s after we first ask the DC-DC to run
    const uint16_t faultNeed = 10;       //1 s of a reported fault
-   const uint16_t dropoutNeed = 20;     //2 s of "not HV active" with no fault bit
+   const uint16_t dropoutNeed = 20;     //2 s of "not running" with no fault
    static uint8_t rc = RC_WATCH;
    static uint16_t timer = 0;
    static uint16_t faultTicks = 0;
@@ -633,7 +634,7 @@ static void DcdcRecovery()
             grace--;
             faultTicks = 0;
          }
-         else if (PCSCan::DcdcFault() || !PCSCan::DcdcHvActive())
+         else if (PCSCan::DcdcFault() || !PCSCan::DcdcRunning())
          {
             healthyTicks = 0;
             if (faultTicks < 1000) faultTicks++;

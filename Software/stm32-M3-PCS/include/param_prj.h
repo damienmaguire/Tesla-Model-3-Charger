@@ -39,7 +39,7 @@
  */
 
 //Define a version string of your firmware here
-#define VER 1.03.D2
+#define VER 1.03.D3
 
 /* Entries must be ordered as follows:
    1. Saveable parameters (id != 0)
@@ -47,7 +47,7 @@
    3. Display values
  */
 //Next param id (increase when adding new parameter!): 25
-//Next value Id: 2065
+//Next value Id: 2066
 /*              category     name         unit       min     max     default id */
 #define PARAM_LIST \
     PARAM_ENTRY(CAT_CHARGER, pacspnt,     "kW",      0,      11,     11,     2  ) \
@@ -120,6 +120,7 @@
     VALUE_ENTRY(DCDCStB,     DCDCST,  2062 ) \
     VALUE_ENTRY(DCDCStC,     DCDCST,  2063 ) \
     VALUE_ENTRY(idcdclim,    "A",     2064 ) \
+    VALUE_ENTRY(ChgEnStat,   CHENST,  2065 ) \
 
 
 
@@ -133,10 +134,13 @@
 #define DSTATES      "0=Idle, 1=12vChg, 2=PchgStart, 3=Precharge, 4=HVactive, 5=Shutdown, 6=Error"
 //DSUBS: the DC-DC converter's state machine step from 0x224 bits 10-14. The step numbers and the way the machine moves
 //between them come from Ian's static reverse engineering of the PCS firmware (December 2026); the short names are best guesses.
-//Step 2 with DCDCStB=1 is what a running DC-DC shows in the older PCS logs. 13 to 17 are the fault steps.
-#define DSUBS        "0=Init, 1=Idle, 2=12vSupport, 3=Mode3A, 4=Mode3B, 5=Mode2Ramp1, 6=Mode2Ramp2, 7=OutputOn1, 8=OutputOn2, 9=OutputRun, 10=OutputSteady, 11=Retry, 12=ModeChgReset, 13=Fault12v, 14=FaultMode3, 15=FaultOutput, 16=FaultHold, 17=FaultLatched"
+//Step 2 with DCDCStB=1 is what a running DC-DC shows in the older PCS logs. 13 to 17 are fault steps in Ian's decode, but the
+//older PCS logs also show step 13 for about 1 s every time the DC-DC starts, so 13 is labelled "StartOrFault".
+#define DSUBS        "0=Init, 1=Idle, 2=12vSupport, 3=Mode3A, 4=Mode3B, 5=Mode2Ramp1, 6=Mode2Ramp2, 7=OutputOn1, 8=OutputOn2, 9=OutputRun, 10=OutputSteady, 11=Retry, 12=ModeChgReset, 13=StartOrFault, 14=FaultMode3, 15=FaultOutput, 16=FaultHold, 17=FaultLatched"
 //DCDCST: the three 2 bit DC-DC status fields in 0x224 bits 0-5 (meaning from static reverse engineering, best guess)
 #define DCDCST       "0=Off, 1=Active, 2=Failed"
+//CHENST: charge enable state from 0x204 byte 0 bits 4-5
+#define CHENST       "0=Standby, 1=Blocked, 2=Enabled, 3=Faulted"
 #define CHFLAGS      "0=None, 1=Enabled, 2=Fault, 4=CheckAlive"
 #define TYPES        "0=48A_1P, 1=32A_1P, 2=16A_3P"
 #define GCFG         "0=None, 1=1P, 2=3P, 3=3PD"

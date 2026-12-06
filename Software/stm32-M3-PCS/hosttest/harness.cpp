@@ -82,19 +82,24 @@ static void pcsModel(PcsModel& m)
 // ---- 0x224 (DC-DC status) frames taken from real logs in CAN_Logs/ ----------------------------------------------
 // Used two ways: (1) fed in every 100 ms during the TX scenarios when PCS_FEED224=1, to prove the 0x224 decode cannot
 // change anything we transmit; (2) the "dcdc224" scenario prints what the firmware decodes from each one.
-struct Frame224 { const char* src; uint8_t b[8]; int A, B, C, st, sub, flt; double amps, lim; };
+struct Frame224 { const char* src; uint8_t b[8]; int A, B, C, st, sub, flt; double amps, lim; int fault, running; };
 static const Frame224 g224[] = {
-    // source                                         payload                                   A  B  C  st sub flt  idcdc  idcdclim  (expected)
-    {"Damien idle unit pcs_msgs_only.csv, 1st frame", {0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  0, 0,  0.0,   0.0},
-    {"Damien idle unit pcs_msgs_only.csv, 182 of 183",{0x00,0x04,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  1, 0,  0.0,   0.0},
-    {"2019M3RHD 3phase_charging.csv, running",        {0x44,0x08,0x00,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  0.0, 220.0},
-    {"2022 2020_pcs_failV4.csv, running 5.5 A",       {0x44,0x08,0x37,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  5.5, 220.0},
-    {"2022 2020_pcs_failV4.csv, running 17.1 A",      {0x44,0x08,0xAB,0x00,0x13,0x11,0x10,0x08}, 0, 1, 0, 1,  2, 0, 17.1, 220.0},
-    {"2022 2020_pcs_failV4.csv, fault step 13",       {0x84,0x35,0x00,0x00,0x00,0x10,0x10,0x08}, 0, 1, 0, 6, 13, 0,  0.0,   0.0},
-    // synthetic frames built from Ian's layout (not seen in a log): fault bit, all three fields failed, top state, max limit
-    {"synthetic: step 17, bit 15, fields 2/2/2",       {0x2A,0xC4,0x00,0x00,0x00,0x00,0x00,0x00}, 2, 2, 2, 0, 17, 1,  0.0,   0.0},
-    {"synthetic: limit field all ones (409.5 A)",      {0x00,0x00,0x00,0xE0,0xFF,0x01,0x00,0x00}, 0, 0, 0, 0,  0, 0,  0.0, 409.5},
-    {"synthetic: current field all ones, no spill",    {0x00,0x00,0xFF,0x0F,0x00,0x00,0x00,0x00}, 0, 0, 0, 0,  0, 0, 409.5,  0.0},
+    // The last two columns are what the DC-DC restart logic should see on this branch: fault? running?
+    // source                                         payload                                   A  B  C  st sub flt  idcdc  idcdclim fault run (expected)
+    {"Damien idle unit pcs_msgs_only.csv, 1st frame", {0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  0, 0,  0.0,   0.0, 0, 0},
+    {"Damien idle unit pcs_msgs_only.csv, 182 of 183",{0x00,0x04,0x00,0x00,0x00,0x00,0x10,0x08}, 0, 0, 0, 0,  1, 0,  0.0,   0.0, 0, 0},
+    {"2019M3RHD 3phase_charging.csv, running",        {0x44,0x08,0x00,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  0.0, 220.0, 0, 1},
+    {"2022 2020_pcs_failV4.csv, running 5.5 A",       {0x44,0x08,0x37,0x00,0x13,0x01,0x10,0x08}, 0, 1, 0, 1,  2, 0,  5.5, 220.0, 0, 1},
+    {"2022 2020_pcs_failV4.csv, running 17.1 A",      {0x44,0x08,0xAB,0x00,0x13,0x11,0x10,0x08}, 0, 1, 0, 1,  2, 0, 17.1, 220.0, 0, 1},
+    {"2022 2020_pcs_failV4.csv, start-up step 13",    {0x84,0x35,0x00,0x00,0x00,0x10,0x10,0x08}, 0, 1, 0, 6, 13, 0,  0.0,   0.0, 0, 0},
+    // synthetic frames built from Ian's layout (not seen in a log)
+    {"synthetic: step 17, bit 15, fields 2/2/2",       {0x2A,0xC4,0x00,0x00,0x00,0x00,0x00,0x00}, 2, 2, 2, 0, 17, 1,  0.0,   0.0, 1, 0},
+    {"synthetic: limit field all ones (409.5 A)",      {0x00,0x00,0x00,0xE0,0xFF,0x01,0x00,0x00}, 0, 0, 0, 0,  0, 0,  0.0, 409.5, 0, 0},
+    {"synthetic: current field all ones, no spill",    {0x00,0x00,0xFF,0x0F,0x00,0x00,0x00,0x00}, 0, 0, 0, 0,  0, 0, 409.5,  0.0, 0, 0},
+    {"synthetic: step 16 (fault hold), no bit 15",     {0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00}, 0, 0, 0, 0, 16, 0,  0.0,   0.0, 1, 0},
+    {"synthetic: step 12 (mode change)",               {0x00,0x30,0x00,0x00,0x00,0x00,0x00,0x00}, 0, 0, 0, 0, 12, 0,  0.0,   0.0, 0, 0},
+    {"synthetic: step 2 but field B failed, no bit 15",{0x08,0x08,0x00,0x00,0x00,0x00,0x00,0x00}, 0, 2, 0, 0,  2, 0,  0.0,   0.0, 1, 0},
+    {"synthetic: step 5 (output ramp), field A on",    {0x01,0x14,0x00,0x00,0x00,0x00,0x00,0x00}, 1, 0, 0, 0,  5, 0,  0.0,   0.0, 0, 1},
 };
 static const int N224 = sizeof(g224) / sizeof(g224[0]);
 static bool g_feed224 = false;
@@ -206,24 +211,27 @@ int main(int argc, char** argv)
     }
     else if (sc == "dcdc224")   // feed each 0x224 frame, print what the firmware decodes
     {
-        // Columns common to V1.02 and the branch come first, so the two outputs can be compared column by column.
-        // DcdcFault/HvActive are what the DC-DC restart logic in main.cpp sees: they must match V1.02 exactly.
+        // Columns common to V1.02 and the branch come first (they must not change), then what the DC-DC restart logic sees.
+        // That part is meant to differ from V1.02 since 1.03.D3 (see handle224), so the branch checks it against the table.
         int bad = 0;
         for (int i = 0; i < N224; i++)
         {
             const Frame224& f = g224[i];
             uint32_t d[2]; memcpy(d, f.b, 8);
             PCSCan::handle224(d);
-            fprintf(g_out, "%-48s st=%d sub=%2d flt=%d idcdc=%6.2f DcdcFault=%d HvActive=%d", f.src, Param::GetInt(Param::DCDCState),
-                    Param::GetInt(Param::DCDCSub), Param::GetInt(Param::DCDCFault), Param::GetFloat(Param::idcdc),
-                    PCSCan::DcdcFault(), PCSCan::DcdcHvActive());
-#ifdef BRANCH
+            fprintf(g_out, "%-48s st=%d sub=%2d flt=%d idcdc=%6.2f", f.src, Param::GetInt(Param::DCDCState),
+                    Param::GetInt(Param::DCDCSub), Param::GetInt(Param::DCDCFault), Param::GetFloat(Param::idcdc));
+#ifndef BRANCH
+            fprintf(g_out, " | V1.02 restart logic sees: fault=%d running(HV active)=%d", PCSCan::DcdcFault(), PCSCan::DcdcHvActive());
+#else
             int A = Param::GetInt(Param::DCDCStA), B = Param::GetInt(Param::DCDCStB), C = Param::GetInt(Param::DCDCStC);
             double lim = Param::GetFloat(Param::idcdclim);
             bool ok = A == f.A && B == f.B && C == f.C && Param::GetInt(Param::DCDCState) == f.st && Param::GetInt(Param::DCDCSub) == f.sub
-                   && Param::GetInt(Param::DCDCFault) == f.flt && fabs(Param::GetFloat(Param::idcdc) - f.amps) < 0.05 && fabs(lim - f.lim) < 0.05;
+                   && Param::GetInt(Param::DCDCFault) == f.flt && fabs(Param::GetFloat(Param::idcdc) - f.amps) < 0.05 && fabs(lim - f.lim) < 0.05
+                   && (int)PCSCan::DcdcFault() == f.fault && (int)PCSCan::DcdcRunning() == f.running;
             if (!ok) bad++;
-            fprintf(g_out, " | A=%d B=%d C=%d idcdclim=%6.2f  %s", A, B, C, lim, ok ? "PASS" : "FAIL");
+            fprintf(g_out, " | A=%d B=%d C=%d idcdclim=%6.2f restart logic sees: fault=%d running=%d  %s", A, B, C, lim,
+                    PCSCan::DcdcFault(), PCSCan::DcdcRunning(), ok ? "PASS" : "FAIL");
 #endif
             fprintf(g_out, "\n");
         }

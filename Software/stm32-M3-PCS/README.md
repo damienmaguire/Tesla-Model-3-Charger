@@ -4,7 +4,7 @@
 
 V1.02: release of the `dev/pcs-fault-fixes` work described below (version string 1.02.R).
 
-Dev branch `dev/pcs-dlc-357` (version string 1.03.D2, NOT a release, not yet bench or car tested): wider PCS firmware compatibility, and a corrected DC-DC status (0x224) decode. See "Compatibility with newer PCS firmware" below.
+Dev branch `dev/pcs-dlc-357` (version string 1.03.D3, NOT a release, not yet bench or car tested): wider PCS firmware compatibility, a corrected DC-DC status (0x224) decode, and a fixed DC-DC restart check (for bench testing). See "Compatibility with newer PCS firmware" below.
 
 28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. These fixes have been tested in Damien's car (December 2026). The fixed timings and limits in the code (DC-DC restart timings, the 50 V / 10 s AC-gone check, the 5 V no-current margin) are still estimates, not measured values.
 
@@ -98,7 +98,7 @@ save
 These fixes have been tested in Damien's car (December 2026), but the fixed timings and limits are still estimates. On a new install, please check:
 
 - `hvage` stays under about 2.5 s while driving. If you have mapped `udcext`, confirm that the HV sent in 0x22A now follows your inverter or BMS, not the slower PCS reading.
-- The DC-DC restart: the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 2 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull, and also while charging if the DC-DC is enabled. A silent drop-out (state not 4, no fault bit) should now restart after 2 seconds, once the 10 second start-up grace has passed.
+- The DC-DC restart (on `dev/pcs-dlc-357` the "running" and "fault" checks were changed in 1.03.D3, see "DC-DC restart check" below): in V1.02 the bit positions and state meanings come from the public Tesla CAN database. The 1 s / 2 s / 3 s / 10 s timings and the “faulted” set (bit 15, state 6, sub-states 12, 13, 14 and 16) are inferred. Watch `DCDCState`, `DCDCFault` and `dcdcretry` on a hard pull, and also while charging if the DC-DC is enabled. A silent drop-out (state not 4, no fault bit) should now restart after 2 seconds, once the 10 second start-up grace has passed.
 - A charge that stops sending current while still below `udclim`: watch `zerocur`, `laststop` (6 = NoCurrent), `chgrestart`, `idc` and `iac`. Confirm it does not restart when the pack is within 5 V of `udclim`, or when you set `nocurT` to 0. A no-current restart briefly turns the DC-DC off as well (a full 0x22A shutdown), so check the 12 V rail during that wait.
 - Automatic charge restarts and alert 73 (`unexpectedAcInputVoltage`): on a restartable stop, confirm `evseact_out` and `acpres_out` go low immediately, `uac` falls below 50 V while CAN is still running, and only then the PCS enable drops. If `uac` stays high or stops updating, `laststop` should become 7 (AcLive) after 10 s and there should be no automatic restart. On a manual (non-EVSE) input the same AC-gone rule applies — if mains is hard-wired and never drops, the charger will not auto-restart.
 - 12 V output, now that 0x3A1 has a valid checksum. The PCS may start following the `udcdc` parameter (default 14.0 V) where it may have been ignoring a bad checksum.
@@ -128,7 +128,11 @@ This branch was built with arm-none-eabi-gcc 14.2.1 (14.2.1 was what was availab
 
 # Compatibility with newer PCS firmware (`dev/pcs-dlc-357`, not yet tested on a car)
 
-Analysis of newer PCS firmware images (see `PCS_Firmware_RE_Findings_2026-12-06.md`) shows they are stricter about the length of some of our messages than the PCS that V1.02 was tested with. This branch lets one build work with both. **If your PCS behaves like the one V1.02 was tested on, nothing it receives changes.**
+Analysis of newer (2026) PCS firmware images (see `PCS_Firmware_RE_Findings_2026-12-06.md`) shows they are stricter about the length of some of our messages than the PCS that V1.02 was tested with. This branch lets one build work with both. **If your PCS behaves like the one V1.02 was tested on, nothing it receives changes.**
+
+Damien's units belong to the older 2019 firmware family. Ian's later reading of the 2019 firmware package (December 2026) shows what that family expects: 0x2B2 = 5 bytes, 0x333 = 4 bytes, 0x3B2 = 8 bytes, and the PCS itself sends 0x364 as 2 bytes. Those are exactly the lengths V1.02 and this branch use, and the 0x2B2 power scale (unsigned, 1 W steps) matches too. A 2019 PCS rejects a shorter 0x2B2 with one "too short" alert, and still uses a longer one but raises one "too long" alert. So it stays at 5 bytes and never moves to 7.
+
+Both the 2019 and the 2026 firmware send the charger status messages 0x204 and 0x264 every 100 ms. (An earlier note said the 2026 images could not send them; that was wrong, they are built on the PCS's second processor.) The controller's charge state machine waits on the 0x204 main state as before.
 
 ## How the controller finds out which PCS it has
 
@@ -167,12 +171,33 @@ The decode of message 0x224 was checked against Ian's static reverse engineering
 |---|---|---|
 | 0–1, 2–3, 4–5 | `DCDCStA`, `DCDCStB`, `DCDCStC` (new) | Three status fields: 0=Off, 1=Active, 2=Failed (the PCS gave up after too many retries) |
 | 6–9 | `DCDCState` (unchanged) | Coarse state from the public Tesla CAN database. Filled in by older PCS firmware (1 while running, 6 after a fault). Never set by the newer firmware images, so it reads 0 there |
-| 10–14 | `DCDCSub` (same bits, new labels) | The converter's real state machine step, 0–17. 0=Init, 1=Idle, 2=12 V support, 13–17 are fault steps |
+| 10–14 | `DCDCSub` (same bits, new labels) | The converter's real state machine step, 0–17. 0=Init, 1=Idle, 2=12 V support, 13=start or fault (see below), 14–17 are fault steps |
 | 15 | `DCDCFault` (unchanged) | The PCS's own "DC-DC faulted" summary flag |
 | 16–27 | `idcdc` (unchanged) | DC-DC output current, 0.1 A steps. Filled in by older PCS firmware; reads 0 on the newer images |
 | 29–40 | `idcdclim` (new) | A current limit, 0.1 A steps. Reads 220.0 A while the DC-DC runs in the older logs, 0 when idle |
 
 New spot value ids: `DCDCStA` 2061, `DCDCStB` 2062, `DCDCStC` 2063, `idcdclim` 2064.
+
+Note on step 13: Ian's decode of the 2026 firmware calls it a fault step, but the older PCS logs show step 13 (with `DCDCState` 6) for exactly 1 second every time the DC-DC starts, just before step 2. So it is labelled `StartOrFault`.
+
+## DC-DC restart check (version 1.03.D3, for bench testing)
+
+In V1.02 the DC-DC restart only counted the DC-DC as running when `DCDCState` was 4 ("HV active"). No log in `CAN_Logs/` ever shows 4: a running DC-DC shows `DCDCState` 1 and `DCDCSub` 2. So with the DC-DC in `activate`, V1.02 could switch a healthy DC-DC off for 3 s up to 5 times after each start. The check now uses the state machine step (`DCDCSub`):
+
+| What 0x224 shows | Treated as | Restart after |
+|---|---|---|
+| bit 15 (`DCDCFault`) set, or any of `DCDCStA/B/C` = 2 (Failed), or `DCDCSub` 16 or 17 | fault | 1 s |
+| `DCDCSub` 2 to 10 with no fault, or `DCDCState` 1 or 4 | running | never |
+| anything else (for example `DCDCSub` 1 idle, 12 mode change, 13 to 15), or no 0x224 for 1 s | not running | 2 s |
+
+- Only step 2 has been seen running in real logs. Steps 3 to 10 are the other "output active" steps in Ian's decode and have never been seen; they are counted as running so that a working converter is never switched off because of a state we do not fully understand.
+- Step 13 is not counted as a fault, because the older PCS shows it for 1 s at every start (see above). If it lasts 2 s, it is restarted.
+- Step 12 (V1.02 counted it as a fault) is a short "mode change" step on the way back to idle. It now counts as "not running", so it is restarted only if it lasts 2 s.
+- Everything else is unchanged: the 10 s grace after start, 3 s off, 10 s wait after a restart, at most 5 restarts in a row, and `dcdcretry`. Nothing that is transmitted changed.
+
+## 0x204 charge enable state
+
+New spot value `ChgEnStat` (id 2065), display only: 0x204 byte 0 bits 4–5, 0=Standby, 1=Blocked, 2=Enabled, 3=Faulted. In the logs it reads 2 for the whole time `CHG_STAT` is 6 (charging), and 3 when `CHG_STAT` is 8 (faulted). The controller does not act on it.
 
 The bit positions of the status fields, the state step, the fault flag and the limit are certain for the decoded firmware. Their **meanings** (and the short state names) are best guesses from reading the code, not from watching a running unit. A running DC-DC in the older logs shows `DCDCSub` = 2 with `DCDCStB` = 1, which agrees with Ian's reading.
 
@@ -180,11 +205,12 @@ Ian's notes say the current is at bits 29–40 and bits 16–27 are always 0. Th
 
 ## Host test
 
-`hosttest/run_hosttest.sh` compiles the real `PCSCan.cpp` from V1.02 and from this branch on a PC, replays the same situations (including a PCS that wants 3 bytes, one that wants 5, one that wants 7, and random alert storms) and compares every CAN frame that would be sent. The old-PCS situations are also run with real 0x224 frames arriving every 100 ms, to show the 0x224 decode cannot change what is sent. It also decodes 0x224 frames copied from `CAN_Logs/` (Damien's idle unit, running and faulted 2019/2020 units) plus a few made-up edge cases, and checks every value. Nothing is transmitted.
+`hosttest/run_hosttest.sh` compiles the real `PCSCan.cpp` from V1.02 and from this branch on a PC, replays the same situations (including a PCS that wants 3 bytes, one that wants 5, one that wants 7, and random alert storms) and compares every CAN frame that would be sent. The old-PCS situations are also run with real 0x224 frames arriving every 100 ms, to show the 0x224 decode cannot change what is sent. It also decodes 0x224 frames copied from `CAN_Logs/` (Damien's idle unit, running and faulted 2019/2020 units) plus a few made-up edge cases, and checks every value.
 
-## Known limit
+`hosttest/run_restart_replay.sh` runs the real DC-DC restart code from `main.cpp` (copied out of the file at test time) on a PC, and replays the 0x224 messages from the logs in `CAN_Logs/` through it with their real timing, plus a few made-up fault cases. A healthy unit must give no restarts and a real fault must give a restart. It runs V1.02 the same way for comparison. Nothing is transmitted.
 
-A newer PCS may not send the charger status message 0x204 at all (the decoded images have no code that sends it), and this controller's charge state machine waits for it. Getting the length right is necessary but may not be enough to charge with such a PCS.
+## Known limits
 
-DC-DC restart logic, still to check: it treats the DC-DC as "running" only when `DCDCState` is 4 (HVactive). In every 0x224 log in `CAN_Logs/`, a DC-DC that is running shows `DCDCState` 1 (older PCS) or would show 0 (newer firmware), never 4. If `activate` includes the DC-DC, this logic may switch a healthy DC-DC off for 3 s up to 5 times after each start. This branch does not change it; watch `dcdcretry` while driving.
+- The 7 byte mode (2026 family) is untested on a real PCS.
+- The DC-DC restart check is untested on a bench or car. Watch `DCDCSub`, `DCDCFault`, `DCDCStA/B/C` and `dcdcretry` on the bench with the DC-DC enabled: `dcdcretry` should stay 0 while the DC-DC runs normally.
 

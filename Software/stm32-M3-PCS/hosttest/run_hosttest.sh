@@ -44,11 +44,11 @@ done
 
 echo; echo "=== 0x224 DC-DC status decode (frames from CAN_Logs/ plus synthetic edge cases) ==="
 "$W/h_master" dcdc224 "$W/out/m_224.txt"; "$W/h_branch" dcdc224 "$W/out/b_224.txt" || echo "BRANCH 0x224 DECODE FAILED"
-echo "-- branch --"; cat "$W/out/b_224.txt"
-# the part before '|' is what V1.02 also decodes, including what the DC-DC restart logic sees: it must not change
-if diff <(grep -v '^#' "$W/out/m_224.txt") <(grep -v '^#' "$W/out/b_224.txt" | sed 's/ | .*//') > /dev/null; then
-  echo "V1.02 columns (DCDCState, DCDCSub, DCDCFault, idcdc, DcdcFault(), DcdcHvActive()): IDENTICAL to $REF"
-else echo "V1.02 columns: DIFFERENT from $REF"; fi
+echo "-- $REF --"; cat "$W/out/m_224.txt"; echo "-- branch --"; cat "$W/out/b_224.txt"
+# the part before '|' is what V1.02 also decodes: it must not change (the restart logic inputs after '|' changed on purpose in 1.03.D3)
+if diff <(grep -v '^#' "$W/out/m_224.txt" | sed 's/ | .*//') <(grep -v '^#' "$W/out/b_224.txt" | sed 's/ | .*//') > /dev/null; then
+  echo "V1.02 decode columns (DCDCState, DCDCSub, DCDCFault, idcdc): IDENTICAL to $REF"
+else echo "V1.02 decode columns: DIFFERENT from $REF"; fi
 
 echo; echo "=== NEWER-UNIT scenarios: 0x2B2 length over time, branch vs $REF ==="
 for s in want7 want7once want7dups want7other want7_stale want7_then5 want6 want8; do

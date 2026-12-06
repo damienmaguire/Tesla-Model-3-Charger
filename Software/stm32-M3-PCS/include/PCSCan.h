@@ -45,8 +45,8 @@ public:
     static uint16_t HvAge10ms();
     //True when the PCS says its DC-DC converter is faulted (based on a recent 0x224 message).
     static bool DcdcFault();
-    //True when a recent 0x224 message says the DC-DC is in "HV active" (state 4), i.e. it is actually running.
-    static bool DcdcHvActive();
+    //True when a recent 0x224 message says the DC-DC is actually running (see handle224 in PCSCan.cpp).
+    static bool DcdcRunning();
     //Goes up by one every time a new good HV reading arrives, so callers can tell new readings from old ones.
     static uint16_t HvSeq();
     //How old the last AC voltage (uac) reading is, in units of 10 ms (stops counting at 60 s).
