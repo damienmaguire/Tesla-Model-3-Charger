@@ -39,7 +39,7 @@
  */
 
 //Define a version string of your firmware here
-#define VER 1.02.R
+#define VER 1.03.D1
 
 /* Entries must be ordered as follows:
    1. Saveable parameters (id != 0)
@@ -47,7 +47,7 @@
    3. Display values
  */
 //Next param id (increase when adding new parameter!): 25
-//Next value Id: 2060
+//Next value Id: 2061
 /*              category     name         unit       min     max     default id */
 #define PARAM_LIST \
     PARAM_ENTRY(CAT_CHARGER, pacspnt,     "kW",      0,      11,     11,     2  ) \
@@ -115,6 +115,7 @@
     VALUE_ENTRY(laststop,    STOPRSN, 2057 ) \
     VALUE_ENTRY(chgrestart,  "dig",   2058 ) \
     VALUE_ENTRY(zerocur,     "s",     2059 ) \
+    VALUE_ENTRY(dlc2b2,      "dig",   2060 ) \
 
 
 

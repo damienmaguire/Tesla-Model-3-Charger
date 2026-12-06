@@ -4,6 +4,8 @@
 
 V1.02: release of the `dev/pcs-fault-fixes` work described below (version string 1.02.R).
 
+Dev branch `dev/pcs-dlc-357` (version string 1.03.D1, NOT a release, not yet bench or car tested): wider PCS firmware compatibility. See "Compatibility with newer PCS firmware" below.
+
 28/11/26: `dev/pcs-fault-fixes` branch. Changes aimed at two long-standing field faults: the DC-DC dropping out on acceleration and regen, and charging sometimes stopping after a few hundred watt-hours. These fixes have been tested in Damien's car (December 2026). The fixed timings and limits in the code (DC-DC restart timings, the 50 V / 10 s AC-gone check, the 5 V no-current margin) are still estimates, not measured values.
 
 The later commits on this branch also restart the DC-DC if it drops out without a fault bit (including while charging), and restart a charge that is still below the HV cut-off but has delivered no current for `nocurT` seconds (default 30).
@@ -123,3 +125,45 @@ Now you can compile stm32-<yourname> by typing
 And upload it to your board using a JTAG/SWD adapter, the updater.py script or the esp8266 web interface.
 
 This branch was built with arm-none-eabi-gcc 14.2.1 (14.2.1 was what was available; 10.3.1 was not). The build had no warnings with the Makefile's `-Wall -Wextra -pedantic`. No binaries are committed on this branch.
+
+# Compatibility with newer PCS firmware (`dev/pcs-dlc-357`, not yet tested on a car)
+
+Analysis of newer PCS firmware images (see `PCS_Firmware_RE_Findings_2026-12-06.md`) shows they are stricter about the length of some of our messages than the PCS that V1.02 was tested with. This branch lets one build work with both. **If your PCS behaves like the one V1.02 was tested on, nothing it receives changes.**
+
+## How the controller finds out which PCS it has
+
+Message 0x2B2 (the power request) starts at 5 bytes, as in V1.02. The PCS tells us if the length is wrong, with its own alert 0x1E ("CAN rationality"). The controller reacts one step at a time:
+
+| PCS says about 0x2B2 | Controller does |
+|---|---|
+| nothing | stays as it is (5 bytes at start-up) |
+| "too long" | 5 bytes becomes 3 bytes (as V1.02). A failed 7 byte try goes back to 5 |
+| "too short" | 3 bytes becomes 5 bytes (as V1.02). If it is already 5 and the PCS still says "too short", it goes to **7 bytes** |
+
+- It never goes above 7. If the PCS is still not happy at 7, it stays at 7.
+- If a PCS says "too long" to the 7 byte frame, the controller goes back to 5, remembers, and does not try 7 again until the next power-up. So it cannot flip between 5 and 7 forever.
+- After any change of length, alerts for the next 2 seconds are ignored when deciding whether to go to 7 (they were caused by the old length).
+- The spot value `dlc2b2` shows the length currently used for 0x2B2 (3, 5 or 7). Use it to see what the controller decided.
+
+## What changes only in the 7 byte ("newer PCS") mode
+
+| Message | 3 / 5 byte mode (V1.02) | 7 byte mode |
+|---|---|---|
+| 0x2B2 power request | 3 or 5 bytes, power in 1 W steps, enable = byte 2 value 0x02 | 7 bytes, power in 2 W steps (signed 16 bit, capped at 32767), enable = byte 2 value 0x01 |
+| 0x333 | 4 bytes | 5 bytes (5th byte 0) |
+| 0x3B2 | 8 bytes | 7 bytes (same first 7 bytes) |
+
+Those lengths and the 2 W step come from reading the newer PCS firmware. That the 2 W step is in watts, that byte 2 bit 0 means "enabled", and the zero 5th byte of 0x333 still need confirming on a real newer PCS.
+
+## Other change
+
+- The temperature readings from message 0x2A4 (`ChgATemp`, `ChgBTemp`, `ChgCTemp`, `DCDCTemp`, `PCSAmbTemp`) were decoded wrongly: every temperature below 40 C was 0.1 C too high (the value is a signed 11 bit number, only 10 bits were used), and the decimals were thrown away. Now they are exact to 0.1 C. These values are for display only, nothing in the controller uses them.
+
+## Host test
+
+`hosttest/run_hosttest.sh` compiles the real `PCSCan.cpp` from V1.02 and from this branch on a PC, replays the same situations (including a PCS that wants 3 bytes, one that wants 5, one that wants 7, and random alert storms) and compares every CAN frame that would be sent. Nothing is transmitted.
+
+## Known limit
+
+A newer PCS may not send the charger status message 0x204 at all (the decoded images have no code that sends it), and this controller's charge state machine waits for it. Getting the length right is necessary but may not be enough to charge with such a PCS.
+

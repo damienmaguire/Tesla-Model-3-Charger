@@ -5,12 +5,26 @@
 //Private helper functions of this file. They are declared here (not in PCSCan.h) so that
 //only this file knows about them, which also keeps the compiler from warning about unused functions.
 static uint8_t CalcPCSChecksum(uint8_t *bytes, uint16_t id);
-static int16_t ProcessTemps(uint16_t InVal);
+static float ProcessTemps(uint16_t InVal);
 static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError);
 
 bool mux3b2=true;
 bool mux545=true;
+//--- Length (DLC) of message 0x2B2: we ask the PCS which length it wants, using its own alert 0x1E ---
+//Older PCS firmware wants 3 bytes, the middle generation wants 5, and the newer firmware that Ian decoded wants 7.
+//We start at 5 (as V1.02 did) and move one step at a time, only when the PCS complains about the length:
+//    Short2B2 = true                    -> send 3 bytes (old layout)
+//    Short2B2 = false, Long2B2 = false  -> send 5 bytes (old layout, the start-up default, same as V1.02)
+//    Long2B2  = true                    -> send 7 bytes (NEW layout, see Msg2B2) and "newer PCS" mode, see below
+//The 3 and 5 byte modes are exactly the same as V1.02. The 7 byte mode is only ever reached after the PCS has said
+//"too short" to a 5 byte 0x2B2, so an older PCS (which never says that) never leaves the V1.02 behaviour.
 bool Short2B2=false;
+bool Long2B2=false;
+static bool Rejected7=false;             //Set if a PCS said "too long" to our 7 byte frame. We then never try 7 again until power-up.
+static const uint16_t AGE_NEVER_DLC = 6000;
+static const uint16_t DLC_SETTLE_10MS = 200;   //2 s. After the length was changed, ignore further length alerts for 2 s
+                                               //(alerts that were already on their way were caused by the OLD length).
+static uint16_t dlcAge10ms = AGE_NEVER_DLC;    //time since the 0x2B2 length last changed (counted by Tick10ms)
 bool GotDCI=false;
 uint16_t PCS_Power_Req=0;
 uint16_t DCDCSpnt=0;
@@ -331,6 +345,7 @@ void PCSCan::Tick10ms()
     if (lvAge10ms < AGE_NEVER) lvAge10ms++;
     if (dcdcAge10ms < AGE_NEVER) dcdcAge10ms++;
     if (acAge10ms < AGE_NEVER) acAge10ms++;
+    if (dlcAge10ms < AGE_NEVER_DLC) dlcAge10ms++;
 }
 
 uint16_t PCSCan::HvAge10ms()
@@ -504,8 +519,30 @@ void PCSCan::Msg2B2(uint16_t Charger_Power)
 {
    //Charge Power Request
    PCS_Power_Req=Charger_Power;//Param::GetFloat(Param::pacspnt)*1000.0f;
-   uint8_t bytes[5];//Older firmware sends this as dlc=3, newer sends as dlc=5.
-                    //A missmatch here will trigger a can rationality error.
+   uint8_t bytes[8];//Older firmware sends this as dlc=3, newer sends as dlc=5. The newest firmware wants dlc=7.
+                    //A missmatch here will trigger a can rationality error, which is how we find out (see ProcessCANRat).
+   if(Long2B2)
+   {
+      //NEW 7 byte layout, only used once the PCS has told us (by alert) that it wants 7 bytes.
+      //Taken from Ian's decode of the PCS firmware, so please confirm it on a newer PCS. Differences to the 3/5 byte layout:
+      // - power is a signed 16 bit number in steps of 2 W (the 3/5 byte layout uses 1 W). A newer PCS would read
+      //   a 1 W step number as half the power. [confirmed in the firmware code; "W" is inferred]
+      // - the charge enable flag is bit 0 of byte 2 (the 3/5 byte layout uses bit 1, 0x02). [confirmed in the firmware code;
+      //   that 1 means "enabled" is inferred]
+      uint16_t raw=(uint16_t)((PCS_Power_Req+1)/2);   //watts to 2 W steps, rounded
+      if(raw>32767) raw=32767;                         //signed 16 bit: never let the sign bit get set
+      bytes[0]=raw & 0xFF;
+      bytes[1]=raw >> 8;
+      if(DigIo::chena_out.Get()) bytes[2]=0x00;//Set charger disabled.
+      else bytes[2]=0x01;//Set charger enabled.
+      bytes[3]=0x00;
+      bytes[4]=0x00;
+      bytes[5]=0x00;
+      bytes[6]=0x00;
+      Param::SetInt(Param::dlc2b2, 7);
+      Can::GetInterface(0)->Send(0x2B2, (uint32_t*)bytes, 7);
+      return;
+   }
    bytes[0]=PCS_Power_Req & 0xFF;//KW scale 0.001 16 bit unsigned in bytes 0 and 1. e.g. 0x0578 = 1400 dec = 1400Watts=1.4kW.
    bytes[1]=PCS_Power_Req >> 8;
    //Byte 2 is the charge enable flag (0x02 = charger enabled), as in the original Arduino sketch.
@@ -515,6 +552,7 @@ void PCSCan::Msg2B2(uint16_t Charger_Power)
    else bytes[2]=0x02;//Set charger enabled.
    bytes[3]=0x00;
    bytes[4]=0x00;
+   Param::SetInt(Param::dlc2b2, Short2B2 ? 3 : 5);
    Can::GetInterface(0)->Send(0x2B2, (uint32_t*)bytes, Short2B2 ? 3 : 5);
 }
 
@@ -535,12 +573,14 @@ void PCSCan::Msg321()
 void PCSCan::Msg333()
 {
 
-   uint8_t bytes[4];//UI charge request message. Can be used as an ac current limit.
+   uint8_t bytes[8];//UI charge request message. Can be used as an ac current limit.
    bytes[0]=0x04;//leaving at 48A for now.
    bytes[1]=0x30;//byte one. 7 bits scale 1. 0x30=48A.
    bytes[2]=0x29;
    bytes[3]=0x07;
-   Can::GetInterface(0)->Send(0x333, (uint32_t*)bytes,4);
+   bytes[4]=0x00;//Only sent in "newer PCS" mode (see Msg2B2): the newer PCS firmware wants 5 bytes here and throws a 4 byte frame
+                 //away. The 5th byte is not used by it, so zero is sent. [length confirmed in the firmware code]
+   Can::GetInterface(0)->Send(0x333, (uint32_t*)bytes,Long2B2 ? 5 : 4);
 }
 
 void PCSCan::Msg3A1()
@@ -572,6 +612,8 @@ void PCSCan::Msg3A1()
 void PCSCan::Msg3B2()
 {
    uint8_t bytes[8];//This msg changed drastically between 2019 and 2020-2021 model firmwares. PCS pays close attention to these two muxes.
+                    //In "newer PCS" mode (see Msg2B2) only the first 7 bytes are sent: the newer firmware wants 7 and
+                    //only uses byte 2 of this message. The bytes themselves are the same in both modes.
     if(mux3b2)//BMS log2 message
     {
    bytes[0]=0xE5;//mux 5=charging.
@@ -582,7 +624,7 @@ void PCSCan::Msg3B2()
    bytes[5]=0x66;
    bytes[6]=0xBB;
    bytes[7]=0x11;
-   Can::GetInterface(0)->Send(0x3B2, (uint32_t*)bytes,8);
+   Can::GetInterface(0)->Send(0x3B2, (uint32_t*)bytes,Long2B2 ? 7 : 8);
    mux3b2=false;
     }
     else
@@ -595,7 +637,7 @@ void PCSCan::Msg3B2()
    bytes[5]=0x66;
    bytes[6]=0xBB;
    bytes[7]=0x06;
-   Can::GetInterface(0)->Send(0x3B2, (uint32_t*)bytes,8);
+   Can::GetInterface(0)->Send(0x3B2, (uint32_t*)bytes,Long2B2 ? 7 : 8);
    mux3b2=true;
     }
 }
@@ -660,14 +702,15 @@ static uint8_t CalcPCSChecksum(uint8_t *bytes, uint16_t id)
 }
 
 
-static int16_t ProcessTemps(uint16_t InVal)
+//Turn one raw 11 bit temperature field from message 0x2A4 into degrees C.
+//The field is a signed 11 bit number, 0.1 C per step, with an offset of +40 C (so a raw 0 means 40.0 C).
+//(The old version only looked at 10 bits and subtracted 1023 instead of 1024 for negative raw values, so every
+//temperature below 40 C was 0.1 C too high, and it threw away the fraction by rounding to whole degrees.)
+static float ProcessTemps(uint16_t InVal)
 {
-    int16_t value = InVal & 0x3ff;
-    if (InVal & 0x400) value -= 0x3ff;
-    value = value * 0.1 + 40;value = InVal & 0x3ff;
-    if (InVal & 0x400) value -= 0x3ff;
-    value = value * 0.1 + 40;
-    return value;
+    int16_t raw = InVal & 0x7FF;          //keep the 11 bits of this field
+    if (raw & 0x400) raw -= 0x800;        //bit 10 is the sign bit: make it a proper negative number
+    return raw * 0.1f + 40.0f;
 }
 
 static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError)
@@ -675,8 +718,34 @@ static void ProcessCANRat(uint16_t AlertCANId,uint8_t AlertRxError)
         switch (AlertCANId)
     {
     case 0x2B2:
-    if(AlertRxError==0x2) Short2B2=true;//msg 0x2B2 is too short so change to long.
-    if(AlertRxError==0x1) Short2B2=false;//msg 0x2B2 is too long so change to short.
+    //AlertRxError 2 = the PCS says our 0x2B2 is too long, 1 = too short.
+    if(AlertRxError==0x2)
+    {
+        if(Long2B2)                        //7 bytes was too long for this PCS: go back to the 5 byte V1.02 behaviour
+        {
+            Long2B2=false;
+            Rejected7=true;                //and never try 7 again, so we can not flip between 5 and 7 forever
+            dlcAge10ms=0;
+        }
+        else if(!Rejected7 || dlcAge10ms>=DLC_SETTLE_10MS)
+        {
+            Short2B2=true;                 //msg 0x2B2 is too long so change to short (same as V1.02).
+        }                                  //(Only after a failed try at 7 do we wait out the settle time first, so one
+                                           //late alert about the 7 byte frame can not also push us down to 3.)
+    }
+    if(AlertRxError==0x1)
+    {
+        if(Short2B2)
+        {
+            Short2B2=false;                //msg 0x2B2 is too short so change to long (same as V1.02).
+            dlcAge10ms=0;
+        }
+        else if(!Long2B2 && !Rejected7 && dlcAge10ms>=DLC_SETTLE_10MS)
+        {
+            Long2B2=true;                  //Already at 5 and still "too short": this is a newer PCS, move to 7.
+            dlcAge10ms=0;                  //If it still says "too short" at 7 we simply stay at 7 (we never go beyond it).
+        }
+    }
     break;
 
     default:
